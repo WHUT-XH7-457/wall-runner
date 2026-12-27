@@ -1,21 +1,25 @@
 package com.wallrunner.client.config;
 
+import com.wallrunner.client.settings.ClientSettings;
+import com.wallrunner.client.settings.PreferencesSettingsRepository;
+import com.wallrunner.client.settings.SettingsRepository;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.ComponentScan;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.PropertySource;
 
-/**
- * Spring DI 配置类。
- *
- * 职责：
- * - 扫描 com.wallrunner.client 包下的所有 Spring Bean。
- * - 加载 classpath 下的 client.properties 外部配置。
- *
- * 设计原则：
- * - 与 server 端统一使用 Spring 构造器注入，消除硬编码单例。
- */
+/** 客户端 Spring 配置：本地设置仓储与单例 ClientSettings。 */
 @Configuration
 @ComponentScan(basePackages = "com.wallrunner.client")
 @PropertySource("classpath:client.properties")
 public class ClientSpringConfig {
+    @Bean
+    public SettingsRepository settingsRepository() {
+        return new PreferencesSettingsRepository();
+    }
+
+    @Bean
+    public ClientSettings clientSettings(SettingsRepository repository) {
+        return repository.load();
+    }
 }

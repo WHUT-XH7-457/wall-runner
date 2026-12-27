@@ -15,4 +15,12 @@ public interface IDedicatedService {
     boolean isRoomActive(String roomId);
     String getOrCreateRoom();
     GameState getGameState();
+
+    default void handleInput(String roomId, String playerId, String action, long sequence) {
+        handleInput(roomId, playerId, action);
+    }
+    default void leavePlayer(String roomId, String playerId) {}
+    default boolean hasRoom(String roomId) { return false; }
+    default boolean isRoomMember(String roomId, String playerId) { return false; }
+    default boolean isPlayerDisconnected(String roomId, String playerId) { return false; }
 }

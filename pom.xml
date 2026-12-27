@@ -14,6 +14,7 @@
 
     <modules>
         <module>shared-core</module>
+        <module>shared-protocol</module>
         <module>server</module>
         <module>client</module>
     </modules>
@@ -29,6 +30,12 @@
 
     <dependencyManagement>
         <dependencies>
+            <!-- 根 POM 未导入 Boot BOM 时 log4j 会传递带入 slf4j 1.7.36；对齐到 Boot 3.1.2 自带的 2.0.7 -->
+            <dependency>
+                <groupId>org.slf4j</groupId>
+                <artifactId>slf4j-api</artifactId>
+                <version>2.0.7</version>
+            </dependency>
             <dependency>
                 <groupId>com.fasterxml.jackson.core</groupId>
                 <artifactId>jackson-databind</artifactId>
@@ -62,6 +69,11 @@
                 <configuration>
                     <release>21</release>
                 </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
             </plugin>
         </plugins>
     </build>

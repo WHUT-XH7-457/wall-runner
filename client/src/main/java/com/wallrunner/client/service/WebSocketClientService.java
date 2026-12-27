@@ -1,124 +1,124 @@
 package com.wallrunner.client.service;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.wallrunner.protocol.ProtocolCodec;
+import com.wallrunner.protocol.ProtocolException;
+import com.wallrunner.protocol.ProtocolLimits;
+import com.wallrunner.protocol.ProtocolMessage;
+import com.wallrunner.protocol.message.*;
 import com.wallrunner.shared.entity.GameState;
+import com.wallrunner.shared.snapshot.GameSnapshot;
 
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
- * WebSocket 客户端。
- *
- * 职责：
- * - 与服务器建立 WebSocket 连接。
- * - 处理消息分片（HttpClient.WebSocket 对大 JSON 拆分为多帧）。
- * - 心跳机制（每5秒 ping）。
- * - 单例模式，网络 I/O 与业务逻辑解耦。
+ * WebSocket 客户端：负责连接、分片重组、心跳与协议编解码。
+ * 本地设置字段仅保留在兼容访问器中，新代码应使用 ClientSettings。
  */
 @Service
-public class WebSocketClientService implements IWebSocketClient {
+public class WebSocketClientService implements IWebSocketClient, DisposableBean {
 
-    private final ObjectMapper mapper = new ObjectMapper()
+    private final ObjectMapper domainMapper = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-    private final HttpClient httpClient = HttpClient.newHttpClient();
+    private final ProtocolCodec protocolCodec = new ProtocolCodec();
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .build();
     private volatile WebSocket webSocket;
     private volatile boolean connected = false;
 
-    // 设置项（外部化配置默认值，可被 Preferences 覆盖）
-    private String playerName;
-    private boolean showFps;
-    private boolean soundEnabled;
-    private boolean predictionEnabled;
-    private boolean showNames;
+    private final com.wallrunner.client.settings.ClientSettings settings;
     private long latency = 0;
-    private String currentRoomId;
-    private String myId;
-    private double timeBonusInterval;
-    private int timeBonusPoints;
-    private String fillColor = "";
-    private String strokeColor = "";
-    private double strokeWidth;
+    private volatile String currentRoomId;
+    private volatile String myId;
+    private String resumePlayerId;
+    private String resumeToken;
+    private String resumeRoomId;
+    private boolean resumeDedicated;
     private java.util.Timer heartbeatTimer;
 
-    // 【跨设备联机】服务器地址配置，默认 localhost，可改为局域网 IP
-    private String serverAddress;
-    private int serverPort;
-
-    // 纯内存 clientId，每个进程独立
     private final String clientId = UUID.randomUUID().toString();
 
-    // 回调
-    private Consumer<GameState> onStateReceived;
-    private Consumer<Map<String, Object>> onMessage;
-    private final List<Map<String, Object>> pendingMessages = new ArrayList<>();
+    private volatile Consumer<GameState> onStateReceived;
+    private volatile Consumer<StateEnvelope> onStateEnvelope;
+    private volatile Consumer<Map<String, Object>> onMessage;
+    private volatile Consumer<String> onConnectionError;
+    private final Object pendingLock = new Object();
+    private final ArrayDeque<Map<String, Object>> pendingMessages = new ArrayDeque<>();
+    private final AtomicLong lastSeenStateTick = new AtomicLong(0L);
 
+    public record StateEnvelope(GameState state, long tick, Map<String, Long> inputAcks) {}
+
+    /** Spring 主构造器：共享由 SettingsRepository 加载的 ClientSettings，不读取 Preferences。 */
+    @org.springframework.beans.factory.annotation.Autowired
+    public WebSocketClientService(com.wallrunner.client.settings.ClientSettings settings) {
+        this.settings = settings != null ? settings : new com.wallrunner.client.settings.ClientSettings();
+    }
+
+    /** 兼容旧的 10 参数直接实例化方式。 */
     public WebSocketClientService(
-            @Value("${client.default.player-name:玩家}") String playerName,
-            @Value("${client.default.show-fps:true}") boolean showFps,
-            @Value("${client.default.sound-enabled:true}") boolean soundEnabled,
-            @Value("${client.default.prediction-enabled:true}") boolean predictionEnabled,
-            @Value("${client.default.show-names:true}") boolean showNames,
-            @Value("${client.default.time-bonus-interval:5.0}") double timeBonusInterval,
-            @Value("${client.default.time-bonus-points:10}") int timeBonusPoints,
-            @Value("${client.default.stroke-width:0.6}") double strokeWidth,
-            @Value("${client.server.address:localhost}") String serverAddress,
-            @Value("${client.server.port:8080}") int serverPort) {
-        this.playerName = playerName;
-        this.showFps = showFps;
-        this.soundEnabled = soundEnabled;
-        this.predictionEnabled = predictionEnabled;
-        this.showNames = showNames;
-        this.timeBonusInterval = timeBonusInterval;
-        this.timeBonusPoints = timeBonusPoints;
-        this.strokeWidth = strokeWidth;
-        this.serverAddress = serverAddress;
-        this.serverPort = serverPort;
+            String playerName, boolean showFps, boolean soundEnabled, boolean predictionEnabled,
+            boolean showNames, double timeBonusInterval, int timeBonusPoints, double strokeWidth,
+            String serverAddress, int serverPort) {
+        this.settings = new com.wallrunner.client.settings.ClientSettings();
+        settings.setPlayerName(playerName);
+        settings.setShowFps(showFps);
+        settings.setSoundEnabled(soundEnabled);
+        settings.setPredictionEnabled(predictionEnabled);
+        settings.setShowNames(showNames);
+        settings.setTimeBonusInterval(timeBonusInterval);
+        settings.setTimeBonusPoints(timeBonusPoints);
+        settings.setStrokeWidth(strokeWidth);
+        settings.setServerAddress(serverAddress);
+        settings.setServerPort(serverPort);
     }
 
-    public String getClientId() { return clientId; }
+    @Override public String getClientId() { return clientId; }
+    public void setOnConnectionError(Consumer<String> callback) { this.onConnectionError = callback; }
 
-    private Consumer<String> onConnectionError;
-
-    public void setOnConnectionError(Consumer<String> callback) {
-        this.onConnectionError = callback;
-    }
-
-    public boolean connect(String uri) {
-        if (connected || webSocket != null) {
-            disconnect();
-        }
+    public synchronized boolean connect(String uri) {
+        if (connected || webSocket != null) disconnect();
         try {
-            webSocket = httpClient.newWebSocketBuilder()
+            WebSocket ws = httpClient.newWebSocketBuilder()
                     .buildAsync(URI.create(uri), new WsListener())
                     .join();
+            webSocket = ws;
             connected = true;
-            System.out.println("[WS Client] Connected, clientId=" + clientId);
             startHeartbeat();
             return true;
         } catch (Exception e) {
-            System.err.println("[WS Client] Connect failed: " + e.getMessage());
             connected = false;
-            // 触发连接错误回调，通知UI显示错误
-            if (onConnectionError != null) {
-                onConnectionError.accept("无法连接到服务器 " + uri + "，请检查地址是否正确或服务器是否运行。");
-            }
+            webSocket = null;
+            Consumer<String> cb = onConnectionError;
+            if (cb != null) cb.accept("无法连接到服务器 " + uri + "，请检查地址是否正确或服务器是否运行。");
             return false;
         }
     }
 
-    public void disconnect() {
+    @Override
+    public void destroy() {
+        disconnect();
+        httpClient.close();
+    }
+
+    @Override
+    public synchronized void disconnect() {
         stopHeartbeat();
         connected = false;
         WebSocket ws = webSocket;
@@ -126,208 +126,179 @@ public class WebSocketClientService implements IWebSocketClient {
         if (ws != null) {
             try {
                 ws.sendClose(WebSocket.NORMAL_CLOSURE, "client leave");
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                // 关闭路径失败无需继续处理，资源引用已释放
+            }
         }
         myId = null;
         currentRoomId = null;
-        pendingMessages.clear();
+        lastSeenStateTick.set(0L);
+        clearPendingMessages();
     }
 
-    /**
-     * 加载本地保存的颜色设置
-     */
-    public void loadSavedColors() {
-        java.util.prefs.Preferences prefs = java.util.prefs.Preferences.userNodeForPackage(com.wallrunner.client.controller.SettingsController.class);
-        boolean autoColor = prefs.getBoolean("auto_color", true);
-        if (!autoColor) {
-            String fill = prefs.get("fill_color", "");
-            String stroke = prefs.get("stroke_color", "");
-            if (fill != null && !fill.isEmpty()) this.fillColor = fill;
-            if (stroke != null && !stroke.isEmpty()) this.strokeColor = stroke;
-        }
+    /** 兼容保留：颜色已由 SettingsRepository 加载到 ClientSettings，无需网络服务读取 Preferences。 */
+    public void loadSavedColors() { }
+
+    @Override public boolean isConnected() { return connected; }
+
+    @Override public void joinDedicated(String name) {
+        boolean useResume = resumeDedicated && resumePlayerId != null && resumeToken != null;
+        sendProtocol(new ModeSelectMessage("dedicated", null, null, name, clientId,
+                nonEmptyOrNull(settings.getFillColor()), nonEmptyOrNull(settings.getStrokeColor()),
+                useResume ? resumePlayerId : null, useResume ? resumeToken : null));
     }
 
-    public boolean isConnected() { return connected; }
+    @Override public void createRoom(String name) { createRoom(name, null); }
 
-    public void joinDedicated(String name) {
-        Map<String, Object> msg = new java.util.HashMap<>();
-        msg.put("type", "mode_select");
-        msg.put("mode", "dedicated");
-        msg.put("name", name);
-        msg.put("clientId", clientId);
-        if (fillColor != null && !fillColor.isEmpty()) {
-            msg.put("fillColor", fillColor);
-            msg.put("strokeColor", strokeColor);
-        }
-        send(msg);
+    @Override public void createRoom(String name, String customRoomId) {
+        sendProtocol(new ModeSelectMessage("relay", "create", nonEmptyOrNull(customRoomId), name, clientId,
+                nonEmptyOrNull(settings.getFillColor()), nonEmptyOrNull(settings.getStrokeColor())));
     }
 
-    public void createRoom(String name) {
-        Map<String, Object> msg = new java.util.HashMap<>();
-        msg.put("type", "mode_select");
-        msg.put("mode", "relay");
-        msg.put("role", "create");
-        msg.put("name", name);
-        msg.put("clientId", clientId);
-        if (fillColor != null && !fillColor.isEmpty()) {
-            msg.put("fillColor", fillColor);
-            msg.put("strokeColor", strokeColor);
-        }
-        send(msg);
+    @Override public void joinRoom(String roomId, String name) {
+        boolean useResume = !resumeDedicated && roomId != null && roomId.equals(resumeRoomId)
+                && resumePlayerId != null && resumeToken != null;
+        sendProtocol(new ModeSelectMessage("relay", "join", roomId, name, clientId,
+                nonEmptyOrNull(settings.getFillColor()), nonEmptyOrNull(settings.getStrokeColor()),
+                useResume ? resumePlayerId : null, useResume ? resumeToken : null));
     }
 
-    public void createRoom(String name, String customRoomId) {
-        Map<String, Object> msg = new java.util.HashMap<>();
-        msg.put("type", "mode_select");
-        msg.put("mode", "relay");
-        msg.put("role", "create");
-        msg.put("name", name);
-        msg.put("clientId", clientId);
-        if (customRoomId != null && !customRoomId.isEmpty()) {
-            msg.put("roomId", customRoomId);
-        }
-        if (fillColor != null && !fillColor.isEmpty()) {
-            msg.put("fillColor", fillColor);
-            msg.put("strokeColor", strokeColor);
-        }
-        send(msg);
+    private static String nonEmptyOrNull(String s) { return s != null && !s.isEmpty() ? s : null; }
+
+    @Override public void sendInput(String action) { sendInput(action, 0L); }
+
+    @Override
+    public void sendInput(String action, long sequence) {
+        sendProtocol(new InputMessage(action, myId != null ? myId : clientId,
+                sequence > 0 ? sequence : null, System.currentTimeMillis(), currentRoomId));
     }
 
-    public void joinRoom(String roomId, String name) {
-        Map<String, Object> msg = new java.util.HashMap<>();
-        msg.put("type", "mode_select");
-        msg.put("mode", "relay");
-        msg.put("role", "join");
-        msg.put("roomId", roomId);
-        msg.put("name", name);
-        msg.put("clientId", clientId);
-        if (fillColor != null && !fillColor.isEmpty()) {
-            msg.put("fillColor", fillColor);
-            msg.put("strokeColor", strokeColor);
-        }
-        send(msg);
-    }
-
-    public void sendInput(String action) {
-        Map<String, Object> msg = new java.util.HashMap<>();
-        msg.put("type", "input");
-        msg.put("action", action);
-        msg.put("playerId", clientId);
-        send(msg);
-    }
-
-    /**
-     * 回复服务器 ping
-     */
+    @Override
     public void sendPong() {
-        Map<String, Object> msg = new java.util.HashMap<>();
-        msg.put("type", "pong");
-        msg.put("playerId", myId != null ? myId : clientId);
-        msg.put("roomId", currentRoomId);
-        msg.put("timestamp", System.currentTimeMillis());
-        send(msg);
+        sendProtocol(new PongMessage(myId != null ? myId : clientId, currentRoomId, System.currentTimeMillis()));
     }
 
-    /**
-     * 客户端主动断开（返回主菜单时调用）
-     */
+    @Override
     public void sendDisconnect() {
-        Map<String, Object> msg = new java.util.HashMap<>();
-        msg.put("type", "disconnect");
-        msg.put("playerId", myId != null ? myId : clientId);
-        msg.put("roomId", currentRoomId);
-        msg.put("timestamp", System.currentTimeMillis());
-        send(msg);
-        // 本地断开连接
+        sendProtocol(new DisconnectMessage(myId != null ? myId : clientId, currentRoomId, System.currentTimeMillis()));
+        clearResumeCredentials();
         disconnect();
     }
 
+    @Override
     public void sendState(GameState state) {
         try {
-            String json = mapper.writeValueAsString(state);
-            send(Map.of("type", "state", "payload", json));
+            sendProtocol(new StateMessage(domainMapper.writeValueAsString(state), null, null, currentRoomId, null));
         } catch (Exception e) {
             System.err.println("[WS Client] Serialize state failed: " + e.getMessage());
         }
     }
 
-    public void send(Map<String, Object> msg) {
-        if (!connected || webSocket == null) return;
+    @Override
+    public void sendState(GameSnapshot snapshot, Map<String, Long> inputAcks) {
         try {
-            String json = mapper.writeValueAsString(msg);
-            webSocket.sendText(json, true);
+            sendProtocol(new StateMessage(domainMapper.writeValueAsString(snapshot.toGameState()),
+                    snapshot.tick(), inputAcks != null && !inputAcks.isEmpty() ? inputAcks : null, currentRoomId, null));
+        } catch (Exception e) {
+            System.err.println("[WS Client] Serialize snapshot failed: " + e.getMessage());
+        }
+    }
+
+    public void sendProtocol(ProtocolMessage message) {
+        try {
+            sendRaw(protocolCodec.encode(message));
+        } catch (ProtocolException e) {
+            System.err.println("[WS Client] Refuse invalid outbound message: " + e.safeMessage());
+        }
+    }
+
+    @Override
+    public void send(Map<String, Object> msg) {
+        try {
+            sendRaw(protocolCodec.encodeLegacyMap(msg));
+        } catch (ProtocolException e) {
+            System.err.println("[WS Client] Refuse invalid map message: " + e.safeMessage());
+        }
+    }
+
+    private void sendRaw(String json) {
+        WebSocket ws = webSocket;
+        if (!connected || ws == null) return;
+        try {
+            ws.sendText(json, true);
         } catch (Exception e) {
             System.err.println("[WS Client] Send failed: " + e.getMessage());
         }
     }
 
-    public void setOnStateReceived(Consumer<GameState> callback) { this.onStateReceived = callback; }
+    @Override public void setOnStateReceived(Consumer<GameState> callback) { this.onStateReceived = callback; }
+    public void setOnStateEnvelope(Consumer<StateEnvelope> callback) { this.onStateEnvelope = callback; }
 
+    @Override
     public void setOnMessage(Consumer<Map<String, Object>> callback) {
         this.onMessage = callback;
-        if (callback != null && !pendingMessages.isEmpty()) {
-            List<Map<String, Object>> copy = new ArrayList<>(pendingMessages);
+        if (callback == null) return;
+        List<Map<String, Object>> replay;
+        synchronized (pendingLock) {
+            replay = new ArrayList<>(pendingMessages);
             pendingMessages.clear();
-            for (Map<String, Object> msg : copy) {
-                callback.accept(msg);
-            }
+        }
+        for (Map<String, Object> msg : replay) callback.accept(msg);
+    }
+
+    public void clearPendingMessages() {
+        synchronized (pendingLock) { pendingMessages.clear(); }
+    }
+
+    private void deliverOrBuffer(Map<String, Object> msg) {
+        Consumer<Map<String, Object>> cb = onMessage;
+        if (cb != null) {
+            cb.accept(msg);
+            return;
+        }
+        synchronized (pendingLock) {
+            while (pendingMessages.size() >= 50) pendingMessages.pollFirst();
+            pendingMessages.addLast(msg);
         }
     }
 
-    public String getPlayerName() { return playerName; }
-    public void setPlayerName(String name) { this.playerName = name != null && !name.isEmpty() ? name : "玩家"; }
-    public boolean isShowFps() { return showFps; }
-    public void setShowFps(boolean v) { this.showFps = v; }
-    public boolean isSoundEnabled() { return soundEnabled; }
-    public void setSoundEnabled(boolean v) { this.soundEnabled = v; }
-    public boolean isPredictionEnabled() { return predictionEnabled; }
-    public void setPredictionEnabled(boolean v) { this.predictionEnabled = v; }
-    public boolean isShowNames() { return showNames; }
-    public void setShowNames(boolean v) { this.showNames = v; }
-    public long getLatency() { return latency; }
-    public String getCurrentRoomId() { return currentRoomId; }
-    public void setCurrentRoomId(String id) { this.currentRoomId = id; }
-    public String getMyId() { return myId; }
-    public void setMyId(String id) { this.myId = id; }
-    public double getTimeBonusInterval() { return timeBonusInterval; }
-    public void setTimeBonusInterval(double v) { this.timeBonusInterval = v > 0 ? v : 5.0; }
-    public int getTimeBonusPoints() { return timeBonusPoints; }
-    public void setTimeBonusPoints(int v) { this.timeBonusPoints = v >= 0 ? v : 10; }
-    public String getFillColor() { return fillColor; }
-    public void setFillColor(String v) { this.fillColor = v != null ? v : ""; }
-    public String getStrokeColor() { return strokeColor; }
-    public void setStrokeColor(String v) { this.strokeColor = v != null ? v : ""; }
-
-    public double getStrokeWidth() { return strokeWidth; }
-    public void setStrokeWidth(double v) { this.strokeWidth = v > 0 ? v : 0.6; }
-
-    public String getServerAddress() { return serverAddress; }
-    public void setServerAddress(String v) { this.serverAddress = v != null && !v.isEmpty() ? v : "localhost"; }
-
-    public int getServerPort() { return serverPort; }
-    public void setServerPort(int v) { this.serverPort = v > 0 && v < 65536 ? v : 8080; }
-
-    /**
-     * 获取完整的 WebSocket 连接 URL
-     */
-    public String getServerUrl() {
-        return "ws://" + serverAddress + ":" + serverPort + "/ws/game";
-    }
+    @Override public String getPlayerName() { return settings.getPlayerName(); }
+    @Override public void setPlayerName(String name) { settings.setPlayerName(name); }
+    @Override public boolean isShowFps() { return settings.isShowFps(); }
+    @Override public void setShowFps(boolean v) { settings.setShowFps(v); }
+    @Override public boolean isSoundEnabled() { return settings.isSoundEnabled(); }
+    @Override public void setSoundEnabled(boolean v) { settings.setSoundEnabled(v); }
+    @Override public boolean isPredictionEnabled() { return settings.isPredictionEnabled(); }
+    @Override public void setPredictionEnabled(boolean v) { settings.setPredictionEnabled(v); }
+    @Override public boolean isShowNames() { return settings.isShowNames(); }
+    @Override public void setShowNames(boolean v) { settings.setShowNames(v); }
+    @Override public long getLatency() { return latency; }
+    @Override public String getCurrentRoomId() { return currentRoomId; }
+    @Override public void setCurrentRoomId(String id) { this.currentRoomId = id; }
+    @Override public String getMyId() { return myId; }
+    @Override public void setMyId(String id) { this.myId = id; }
+    @Override public double getTimeBonusInterval() { return settings.getTimeBonusInterval(); }
+    @Override public void setTimeBonusInterval(double v) { settings.setTimeBonusInterval(v); }
+    @Override public int getTimeBonusPoints() { return settings.getTimeBonusPoints(); }
+    @Override public void setTimeBonusPoints(int v) { settings.setTimeBonusPoints(v); }
+    @Override public String getFillColor() { return settings.getFillColor(); }
+    @Override public void setFillColor(String v) { settings.setFillColor(v); }
+    @Override public String getStrokeColor() { return settings.getStrokeColor(); }
+    @Override public void setStrokeColor(String v) { settings.setStrokeColor(v); }
+    @Override public double getStrokeWidth() { return settings.getStrokeWidth(); }
+    @Override public void setStrokeWidth(double v) { settings.setStrokeWidth(v); }
+    @Override public String getServerAddress() { return settings.getServerAddress(); }
+    @Override public void setServerAddress(String v) { settings.setServerAddress(v); }
+    @Override public int getServerPort() { return settings.getServerPort(); }
+    @Override public void setServerPort(int v) { settings.setServerPort(v); }
+    @Override public String getServerUrl() { return "ws://" + settings.getServerAddress() + ":" + settings.getServerPort() + "/ws/game"; }
 
     private void startHeartbeat() {
         stopHeartbeat();
         heartbeatTimer = new java.util.Timer("ws-heartbeat", true);
         heartbeatTimer.scheduleAtFixedRate(new java.util.TimerTask() {
-            @Override
-            public void run() {
-                if (connected && webSocket != null) {
-                    try {
-                        Map<String, Object> ping = Map.of("type", "ping", "clientId", clientId, "timestamp", System.currentTimeMillis());
-                        webSocket.sendText(mapper.writeValueAsString(ping), true);
-                    } catch (Exception e) {
-                        System.err.println("[WS Client] Heartbeat failed: " + e.getMessage());
-                    }
-                }
+            @Override public void run() {
+                if (connected) sendProtocol(new PingMessage(clientId, myId, currentRoomId, System.currentTimeMillis()));
             }
         }, 5000, 5000);
     }
@@ -339,21 +310,41 @@ public class WebSocketClientService implements IWebSocketClient {
         }
     }
 
+    private void rememberResume(String token, String roomId, boolean dedicated) {
+        if (token == null || myId == null) return;
+        synchronized (this) {
+            resumeToken = token;
+            resumePlayerId = myId;
+            resumeRoomId = roomId;
+            resumeDedicated = dedicated;
+        }
+    }
+
+    public synchronized void clearResumeCredentials() {
+        resumeToken = null;
+        resumePlayerId = null;
+        resumeRoomId = null;
+    }
+
     private class WsListener implements WebSocket.Listener {
         private final StringBuilder textBuffer = new StringBuilder();
 
-        @Override
-        public void onOpen(WebSocket webSocket) {
-            webSocket.request(1);
-        }
+        @Override public void onOpen(WebSocket webSocket) { webSocket.request(1); }
 
         @Override
         public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+            if (data.length() > ProtocolLimits.MAX_MESSAGE_CHARS
+                    || textBuffer.length() + data.length() > ProtocolLimits.MAX_MESSAGE_CHARS) {
+                textBuffer.setLength(0);
+                webSocket.abort();
+                connected = false;
+                return null;
+            }
             textBuffer.append(data);
             if (last) {
                 String fullMessage = textBuffer.toString();
                 textBuffer.setLength(0);
-                handleMessage(fullMessage);
+                handleFullMessage(fullMessage);
             }
             webSocket.request(1);
             return null;
@@ -361,72 +352,66 @@ public class WebSocketClientService implements IWebSocketClient {
 
         @Override
         public void onError(WebSocket webSocket, Throwable error) {
-            System.err.println("[WS Client] WebSocket Error: " + error.getMessage());
             connected = false;
-            if (onConnectionError != null) {
-                onConnectionError.accept("连接错误: " + error.getMessage());
-            }
+            Consumer<String> cb = onConnectionError;
+            if (cb != null) cb.accept("连接错误: " + error.getMessage());
         }
 
         @Override
         public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-            System.out.println("[WS Client] Connection closed: " + statusCode + " " + reason);
             connected = false;
-            if (onConnectionError != null && statusCode != WebSocket.NORMAL_CLOSURE) {
-                onConnectionError.accept("连接已断开 (" + statusCode + "): " + reason);
+            Consumer<String> cb = onConnectionError;
+            if (cb != null && statusCode != WebSocket.NORMAL_CLOSURE) {
+                cb.accept("连接已断开 (" + statusCode + "): " + reason);
             }
             return null;
         }
 
-        private void handleMessage(String fullMessage) {
+        private void handleFullMessage(String fullMessage) {
             try {
-                Map<String, Object> msg = mapper.readValue(fullMessage, new TypeReference<>() {});
-                String type = (String) msg.get("type");
-
-                if ("room_created".equals(type)) {
-                    String roomId = (String) msg.get("roomId");
-                    if (roomId != null) {
-                        currentRoomId = roomId;
-                        myId = clientId;
-                    }
-                } else if ("joined_room".equals(type)) {
-                    String roomId = (String) msg.get("roomId");
-                    String playerId = (String) msg.get("playerId");
-                    if (roomId != null) currentRoomId = roomId;
-                    if (playerId != null) myId = playerId;
-                    else myId = clientId;
-                } else if ("mode_confirmed".equals(type)) {
-                    String playerId = (String) msg.get("playerId");
-                    if (playerId != null) myId = playerId;
-                    else myId = clientId;
+                ProtocolMessage message = protocolCodec.decode(fullMessage);
+                if (message instanceof ModeConfirmedMessage m) {
+                    if (m.playerId() != null) myId = m.playerId();
+                    if (m.roomId() != null) currentRoomId = m.roomId();
+                    rememberResume(m.resumeToken(), currentRoomId, true);
+                } else if (message instanceof RoomCreatedMessage m) {
+                    if (m.roomId() != null) currentRoomId = m.roomId();
+                    myId = m.playerId() != null ? m.playerId() : clientId;
+                    rememberResume(m.resumeToken(), currentRoomId, false);
+                } else if (message instanceof JoinedRoomMessage m) {
+                    if (m.roomId() != null) currentRoomId = m.roomId();
+                    if (m.playerId() != null) myId = m.playerId();
+                    rememberResume(m.resumeToken(), currentRoomId, false);
                 }
 
-                if ("ping".equals(type)) {
-                    // 收到服务器 ping，立即回复 pong
+                if (message.type() == com.wallrunner.protocol.MessageType.PING) {
                     sendPong();
-                } else if ("state".equals(type) && onStateReceived != null) {
-                    Object payload = msg.get("payload");
-                    String payloadJson;
-                    if (payload instanceof String) {
-                        payloadJson = (String) payload;
-                    } else {
-                        payloadJson = mapper.writeValueAsString(payload);
-                    }
-                    GameState state = mapper.readValue(payloadJson, GameState.class);
-                    onStateReceived.accept(state);
-                } else if (onMessage != null) {
-                    onMessage.accept(msg);
-                } else {
-                    if (!"state".equals(type)) {
-                        pendingMessages.add(msg);
-                        if (pendingMessages.size() > 50) {
-                            pendingMessages.remove(0);
-                        }
-                    }
+                    return;
                 }
+                if (message instanceof StateMessage sm) {
+                    GameState state = domainMapper.readValue(sm.payload(), GameState.class);
+                    long tick;
+                    if (sm.tick() != null) {
+                        tick = sm.tick();
+                        lastSeenStateTick.accumulateAndGet(tick, Math::max);
+                    } else {
+                        tick = lastSeenStateTick.incrementAndGet();
+                    }
+                    Consumer<StateEnvelope> envCb = onStateEnvelope;
+                    Consumer<GameState> legacyCb = onStateReceived;
+                    if (envCb != null) {
+                        envCb.accept(new StateEnvelope(state, tick,
+                                sm.inputAcks() != null ? sm.inputAcks() : Map.of()));
+                    } else if (legacyCb != null) {
+                        legacyCb.accept(state);
+                    }
+                    return;
+                }
+                deliverOrBuffer(protocolCodec.toLegacyMap(message));
+            } catch (ProtocolException e) {
+                System.err.println("[WS Client] Protocol message rejected: " + e.code() + " " + e.safeMessage());
             } catch (Exception e) {
                 System.err.println("[WS Client] Parse error: " + e.getMessage());
-                System.err.println("[WS Client] Raw: " + fullMessage.substring(0, Math.min(200, fullMessage.length())));
             }
         }
     }

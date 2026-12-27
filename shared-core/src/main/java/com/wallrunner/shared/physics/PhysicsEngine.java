@@ -43,6 +43,7 @@ public class PhysicsEngine implements IPhysicsEngine {
     private final IPlayerCollisionResolver playerCollisionResolver;
     private final IInputHandler inputHandler;
     private final GameEventBus eventBus;
+    private final java.util.Random random;
 
     // 复用缓冲区，避免每帧创建新对象
     private final Map<String, Boolean> blockedMap = new HashMap<>(16);
@@ -62,6 +63,25 @@ public class PhysicsEngine implements IPhysicsEngine {
                          IPlayerCollisionResolver playerCollisionResolver,
                          IInputHandler inputHandler,
                          GameEventBus eventBus) {
+        this(movementSystem, collisionDetector, obstacleManager, collectibleManager, cameraSystem,
+                knockbackSystem, invincibilitySystem, deathSystem, scoreCalculator, difficultyManager,
+                playerCollisionResolver, inputHandler, eventBus, new java.util.Random());
+    }
+
+    public PhysicsEngine(IMovementSystem movementSystem,
+                         ICollisionDetector collisionDetector,
+                         IObstacleManager obstacleManager,
+                         ICollectibleManager collectibleManager,
+                         ICameraSystem cameraSystem,
+                         IKnockbackSystem knockbackSystem,
+                         IInvincibilitySystem invincibilitySystem,
+                         IDeathSystem deathSystem,
+                         IScoreCalculator scoreCalculator,
+                         IDifficultyManager difficultyManager,
+                         IPlayerCollisionResolver playerCollisionResolver,
+                         IInputHandler inputHandler,
+                         GameEventBus eventBus,
+                         java.util.Random random) {
         this.movementSystem = movementSystem;
         this.collisionDetector = collisionDetector;
         this.obstacleManager = obstacleManager;
@@ -75,6 +95,7 @@ public class PhysicsEngine implements IPhysicsEngine {
         this.playerCollisionResolver = playerCollisionResolver;
         this.inputHandler = inputHandler;
         this.eventBus = eventBus;
+        this.random = java.util.Objects.requireNonNull(random);
     }
 
     /**
@@ -82,13 +103,21 @@ public class PhysicsEngine implements IPhysicsEngine {
      * UML 建模意义：展示创建型模式（工厂方法）。
      */
     public static PhysicsEngine createDefault(GameEventBus eventBus) {
+        return createDefault(eventBus, new java.util.Random());
+    }
+
+    public static PhysicsEngine createDefault(GameEventBus eventBus, long seed) {
+        return createDefault(eventBus, new java.util.Random(seed));
+    }
+
+    public static PhysicsEngine createDefault(GameEventBus eventBus, java.util.Random random) {
         ICollisionDetector collisionDetector = new CollisionSystem();
         IKnockbackSystem knockbackSystem = new KnockbackSystem();
         return new PhysicsEngine(
                 new MovementSystem(collisionDetector),
                 collisionDetector,
-                new ObstacleManager(collisionDetector),
-                new CollectibleManager(collisionDetector),
+                new ObstacleManager(collisionDetector, random),
+                new CollectibleManager(collisionDetector, random),
                 new CameraSystem(),
                 knockbackSystem,
                 new InvincibilitySystem(),
@@ -97,7 +126,8 @@ public class PhysicsEngine implements IPhysicsEngine {
                 new DifficultyManager(),
                 new PlayerCollisionResolver(knockbackSystem, eventBus),
                 new InputHandler(),
-                eventBus
+                eventBus,
+                random
         );
     }
 
@@ -348,9 +378,7 @@ public class PhysicsEngine implements IPhysicsEngine {
         return activePlayersBuf;
     }
 
-    private static final java.util.Random RANDOM = new java.util.Random();
-
     private int random(int min, int max) {
-        return RANDOM.nextInt(max - min + 1) + min;
+        return random.nextInt(max - min + 1) + min;
     }
 }

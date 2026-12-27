@@ -20,6 +20,7 @@ public class PlayerCollisionResolver implements IPlayerCollisionResolver {
     private final IKnockbackSystem knockbackSystem;
     private final GameEventBus eventBus;
 
+    /** @deprecated 请注入会话级 GameEventBus。 */ @Deprecated
     public PlayerCollisionResolver(IKnockbackSystem knockbackSystem) {
         this(knockbackSystem, GameEventBus.getInstance());
     }

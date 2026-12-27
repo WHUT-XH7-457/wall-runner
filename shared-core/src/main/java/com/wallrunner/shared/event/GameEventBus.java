@@ -1,55 +1,61 @@
 package com.wallrunner.shared.event;
 
-import java.lang.ref.WeakReference;
-import java.util.Iterator;
-import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
- * 游戏事件总线 —— Observer 模式实现（已修正）。
- * 
- * 修正内容：
- * 1. 使用 LinkedHashSet 替代 ArrayList，subscribe/unsubscribe 均为 O(1)
- * 2. 使用 WeakReference 包装监听器，避免内存泄漏（监听器被GC时自动清理）
- * 3. publish 时自动清理已失效的 WeakReference
- * 
- * UML 建模意义：中央事件分发器，所有子系统通过此总线解耦通信。
- * 设计原则：依赖倒置（DIP）、单一职责（SRP）。
+ * 会话级游戏事件总线。
+ *
+ * 订阅期间由总线强引用持有监听器，避免监听器被 GC 意外回收；
+ * 通过 unsubscribe、Subscription.close 或 close 显式注销。
+ * 发布与订阅/退订可在不同线程安全并发执行。
+ *
+ * getInstance() 仅为尚未迁移的旧代码保留，新的会话应通过构造器创建独立实例。
  */
-public class GameEventBus {
+public class GameEventBus implements AutoCloseable {
+
     private static final GameEventBus INSTANCE = new GameEventBus();
-    public static GameEventBus getInstance() { return INSTANCE; }
 
-    private final Map<GameEvent.EventType, Set<WeakReference<Consumer<GameEvent>>>> listeners = new ConcurrentHashMap<>();
+    public static GameEventBus getInstance() {
+        return INSTANCE;
+    }
 
-    private GameEventBus() {}
+    private final Map<GameEvent.EventType, CopyOnWriteArrayList<Consumer<GameEvent>>> listeners =
+            new ConcurrentHashMap<>();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    public GameEventBus() {}
 
     public void subscribe(GameEvent.EventType type, Consumer<GameEvent> listener) {
-        listeners.computeIfAbsent(type, k -> new LinkedHashSet<>()).add(new WeakReference<>(listener));
+        if (type == null || listener == null) throw new IllegalArgumentException("type/listener must not be null");
+        if (closed.get()) throw new IllegalStateException("Event bus is closed");
+        listeners.computeIfAbsent(type, k -> new CopyOnWriteArrayList<>()).add(listener);
+    }
+
+    /** 返回可关闭的订阅句柄，关闭句柄后自动退订。 */
+    public Subscription subscribeWithHandle(GameEvent.EventType type, Consumer<GameEvent> listener) {
+        subscribe(type, listener);
+        return new Subscription(type, listener);
     }
 
     public void unsubscribe(GameEvent.EventType type, Consumer<GameEvent> listener) {
-        Set<WeakReference<Consumer<GameEvent>>> set = listeners.get(type);
-        if (set != null) {
-            set.removeIf(ref -> ref.get() == null || ref.get() == listener);
-        }
+        List<Consumer<GameEvent>> list = listeners.get(type);
+        if (list == null) return;
+        list.removeIf(existing -> existing == listener);
+        if (list.isEmpty()) listeners.remove(type, list);
     }
 
     public void publish(GameEvent event) {
-        Set<WeakReference<Consumer<GameEvent>>> set = listeners.get(event.getType());
-        if (set == null) return;
-        Iterator<WeakReference<Consumer<GameEvent>>> it = set.iterator();
-        while (it.hasNext()) {
-            WeakReference<Consumer<GameEvent>> ref = it.next();
-            Consumer<GameEvent> listener = ref.get();
-            if (listener == null) {
-                it.remove(); // 自动清理已GC的监听器
-            } else {
-                listener.accept(event);
-            }
+        if (event == null || closed.get()) return;
+        List<Consumer<GameEvent>> list = listeners.get(event.getType());
+        if (list == null) return;
+        for (Consumer<GameEvent> listener : list) {
+            if (closed.get()) return;
+            listener.accept(event);
         }
     }
 
@@ -58,7 +64,40 @@ public class GameEventBus {
     }
 
     public int listenerCount(GameEvent.EventType type) {
-        Set<WeakReference<Consumer<GameEvent>>> set = listeners.get(type);
-        return set == null ? 0 : (int) set.stream().filter(ref -> ref.get() != null).count();
+        List<Consumer<GameEvent>> list = listeners.get(type);
+        return list == null ? 0 : list.size();
+    }
+
+    public boolean isClosed() {
+        return closed.get();
+    }
+
+    @Override
+    public void close() {
+        if (closed.compareAndSet(false, true)) {
+            listeners.clear();
+        }
+    }
+
+    public final class Subscription implements AutoCloseable {
+        private final GameEvent.EventType type;
+        private final Consumer<GameEvent> listener;
+        private final AtomicBoolean active = new AtomicBoolean(true);
+
+        private Subscription(GameEvent.EventType type, Consumer<GameEvent> listener) {
+            this.type = type;
+            this.listener = listener;
+        }
+
+        public boolean isActive() {
+            return active.get() && !closed.get();
+        }
+
+        @Override
+        public void close() {
+            if (active.compareAndSet(true, false)) {
+                unsubscribe(type, listener);
+            }
+        }
     }
 }

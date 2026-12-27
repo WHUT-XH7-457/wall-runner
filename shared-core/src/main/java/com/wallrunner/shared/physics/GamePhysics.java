@@ -12,6 +12,7 @@ import com.wallrunner.shared.event.GameEventBus;
  * 
  * @deprecated 请直接使用 {@link PhysicsEngine} 以获得完整接口隔离优势。
  */
+@Deprecated
 public class GamePhysics {
     private GamePhysics() {}
 

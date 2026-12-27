@@ -1,6 +1,7 @@
 package com.wallrunner.client.service;
 
 import com.wallrunner.shared.entity.GameState;
+import com.wallrunner.shared.snapshot.GameSnapshot;
 
 import java.util.Map;
 import java.util.function.Consumer;
@@ -18,7 +19,9 @@ public interface IWebSocketClient {
     void createRoom(String name, String customRoomId);
     void joinRoom(String roomId, String name);
     void sendInput(String action);
+    default void sendInput(String action, long sequence) { sendInput(action); }
     void sendState(GameState state);
+    default void sendState(GameSnapshot snapshot, java.util.Map<String, Long> inputAcks) { sendState(snapshot.toGameState()); }
     void sendPong();
     void sendDisconnect();
     String getClientId();

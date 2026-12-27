@@ -37,6 +37,7 @@ public class DeathSystem implements IDeathSystem {
 
     private final GameEventBus eventBus;
 
+    /** @deprecated 请注入会话级 GameEventBus。 */ @Deprecated
     public DeathSystem() {
         this.eventBus = GameEventBus.getInstance();
     }

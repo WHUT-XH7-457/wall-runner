@@ -2,8 +2,11 @@ package com.wallrunner.server.service;
 
 import java.util.Map;
 
+import com.wallrunner.protocol.ProtocolCodec;
+import com.wallrunner.protocol.message.InputMessage;
+import com.wallrunner.protocol.message.StateMessage;
+import com.wallrunner.server.ws.WebSocketSender;
 import org.springframework.stereotype.Service;
-import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -12,9 +15,8 @@ import com.wallrunner.shared.entity.GameState;
 import com.wallrunner.shared.entity.Player;
 
 /**
- * P2P 转发模式（Relay）：服务端仅做消息中继，不运行物理。
- *
- * 原则：纯网络 I/O，零游戏逻辑。
+ * Relay 模式：服务端只做受权限约束的消息中继，不运行权威物理。
+ * 发送统一经过 WebSocketSender（会话级发送锁）与 ProtocolCodec（类型契约）。
  */
 @Service
 public class RelayService implements IRelayService {
@@ -23,6 +25,7 @@ public class RelayService implements IRelayService {
     private final SessionManager sessionManager;
     private final ObjectMapper objectMapper = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private final ProtocolCodec protocolCodec = new ProtocolCodec();
 
     public RelayService(RoomManager roomManager, SessionManager sessionManager) {
         this.roomManager = roomManager;
@@ -32,18 +35,16 @@ public class RelayService implements IRelayService {
     @Override
     public String createRoom(String hostSessionId) {
         String roomId = roomManager.createRoom(hostSessionId);
-        sessionManager.bindRoom(hostSessionId, roomId);
+        if (roomId != null) sessionManager.bindRoom(hostSessionId, roomId);
         return roomId;
     }
 
     @Override
     public String createRoom(String hostSessionId, String customRoomId) {
         if (customRoomId != null && !customRoomId.isEmpty()) {
-            if (roomManager.isRoomExists(customRoomId)) {
-                return null;
-            }
+            if (roomManager.isRoomExists(customRoomId)) return null;
             String roomId = roomManager.createRoom(customRoomId, hostSessionId);
-            sessionManager.bindRoom(hostSessionId, roomId);
+            if (roomId != null) sessionManager.bindRoom(hostSessionId, roomId);
             return roomId;
         }
         return createRoom(hostSessionId);
@@ -52,86 +53,88 @@ public class RelayService implements IRelayService {
     @Override
     public boolean joinRoom(String roomId, Player player, WebSocketSession session) {
         boolean ok = roomManager.joinRoom(roomId, player);
-        if (ok) {
-            sessionManager.bindRoom(session.getId(), roomId);
-        }
+        if (ok && session != null) sessionManager.bindRoom(session.getId(), roomId);
         return ok;
     }
 
-    @SuppressWarnings("UseSpecificCatch")
     public void notifyHost(String roomId, Map<String, Object> msg) {
-        GameState state = roomManager.getRoom(roomId);
-        if (state == null) return;
         String hostId = roomManager.getHost(roomId);
         if (hostId == null) return;
         WebSocketSession host = sessionManager.getSession(hostId);
-        if (host != null && host.isOpen()) {
-            try {
-                host.sendMessage(new TextMessage(objectMapper.writeValueAsString(msg)));
-            } catch (Exception e) {
-                System.err.println("[RelayService] notify host failed: " + e.getMessage());
+        sendMap(host, msg);
+    }
+
+    @Override
+    public void broadcastFromHost(String roomId, StateMessage stateMsg, WebSocketSession sender) {
+        String hostId = roomManager.getHost(roomId);
+        if (hostId == null || sender == null || !hostId.equals(sender.getId())) return;
+        StateMessage normalized = new StateMessage(stateMsg.payload(), stateMsg.tick(),
+                stateMsg.inputAcks(), roomId, stateMsg.timestamp());
+        String json = protocolCodec.encode(normalized);
+        for (WebSocketSession s : sessionManager.getAllSessions().values()) {
+            if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()
+                    && !s.getId().equals(sender.getId())) {
+                WebSocketSender.send(s, json);
             }
         }
     }
 
-    @SuppressWarnings("UseSpecificCatch")
     @Override
     public void broadcastFromHost(String roomId, Map<String, Object> msg, WebSocketSession sender) {
-        GameState state = roomManager.getRoom(roomId);
-        if (state == null) return;
+        String json = protocolCodec.encodeLegacyMap(msg);
         String hostId = roomManager.getHost(roomId);
-        if (hostId == null || !hostId.equals(sender.getId())) return;
-        try {
-            String json = objectMapper.writeValueAsString(msg);
-            TextMessage tm = new TextMessage(json);
-            for (WebSocketSession s : sessionManager.getAllSessions().values()) {
-                if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen() && !s.getId().equals(sender.getId())) {
-                    s.sendMessage(tm);
-                }
+        if (hostId == null || sender == null || !hostId.equals(sender.getId())) return;
+        for (WebSocketSession s : sessionManager.getAllSessions().values()) {
+            if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()
+                    && !s.getId().equals(sender.getId())) {
+                WebSocketSender.send(s, json);
             }
-        } catch (Exception e) {
-            System.err.println("[RelayService] broadcast failed: " + e.getMessage());
         }
     }
 
-    @SuppressWarnings("UseSpecificCatch")
     public void broadcastToRoom(String roomId, Map<String, Object> msg, String excludeSessionId) {
-        try {
-            String json = objectMapper.writeValueAsString(msg);
-            TextMessage tm = new TextMessage(json);
-            for (WebSocketSession s : sessionManager.getAllSessions().values()) {
-                if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen() && !s.getId().equals(excludeSessionId)) {
-                    s.sendMessage(tm);
-                }
+        String json = protocolCodec.encodeLegacyMap(msg);
+        for (WebSocketSession s : sessionManager.getAllSessions().values()) {
+            if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()
+                    && !s.getId().equals(excludeSessionId)) {
+                WebSocketSender.send(s, json);
             }
-        } catch (Exception e) {
-            System.err.println("[RelayService] broadcast failed: " + e.getMessage());
         }
     }
 
-    @SuppressWarnings("UseSpecificCatch")
     @Override
-    public void relayInput(String roomId, Map<String, Object> msg, WebSocketSession sender) {
-        GameState state = roomManager.getRoom(roomId);
-        if (state == null) return;
+    public void relayInput(String roomId, InputMessage inputMsg, WebSocketSession sender) {
+        if (sender == null || !roomManager.isRoomExists(roomId)) return;
+        if (!roomManager.getRoomMembers(roomId).contains(inputMsg.playerId())) return;
         String hostId = roomManager.getHost(roomId);
-        if (hostId == null) return;
+        if (hostId == null || hostId.equals(sender.getId())) return;
         WebSocketSession host = sessionManager.getSession(hostId);
         if (host != null && host.isOpen()) {
-            try {
-                host.sendMessage(new TextMessage(objectMapper.writeValueAsString(msg)));
-            } catch (Exception e) {
-                System.err.println("[RelayService] relay to host failed: " + e.getMessage());
-            }
+            InputMessage normalized = new InputMessage(inputMsg.action(), inputMsg.playerId(),
+                    inputMsg.sequence(), inputMsg.timestamp(), roomId);
+            WebSocketSender.send(host, protocolCodec.encode(normalized));
         }
+    }
+
+    @Override
+    public void relayInput(String roomId, Map<String, Object> msg, WebSocketSession sender) {
+        InputMessage typed = (InputMessage) protocolCodec.decodeMap(msg);
+        relayInput(roomId, typed, sender);
     }
 
     @Override
     public void leave(String sessionId) {
         String roomId = sessionManager.getRoomId(sessionId);
-        if (roomId != null) {
-            roomManager.leaveRoom(roomId, sessionId);
-            sessionManager.unregister(sessionId);
+        if (roomId != null) roomManager.leaveRoom(roomId, sessionId);
+        sessionManager.unregister(sessionId);
+    }
+
+    private void sendMap(WebSocketSession session, Map<String, Object> msg) {
+        if (session == null || !session.isOpen()) return;
+        try {
+            WebSocketSender.send(session, objectMapper.writeValueAsString(msg));
+        } catch (Exception e) {
+            org.slf4j.LoggerFactory.getLogger(RelayService.class).warn("Relay map send failed", e);
         }
     }
 }

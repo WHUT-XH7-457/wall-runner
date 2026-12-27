@@ -19,6 +19,7 @@ public class ScoreSystem implements IScoreCalculator {
 
     private final GameEventBus eventBus;
 
+    /** @deprecated 请注入会话级 GameEventBus。 */ @Deprecated
     public ScoreSystem() {
         this.eventBus = GameEventBus.getInstance();
     }

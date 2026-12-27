@@ -15,11 +15,16 @@ import static com.wallrunner.shared.constants.GameConstants.*;
  * UML 建模意义：IObstacleManager 的具体实现，展示组合关系。
  */
 public class ObstacleManager implements IObstacleManager {
-    private final Random random = new Random();
+    private final Random random;
     private final ICollisionDetector collisionDetector;
 
     public ObstacleManager(ICollisionDetector collisionDetector) {
+        this(collisionDetector, new Random());
+    }
+
+    public ObstacleManager(ICollisionDetector collisionDetector, Random random) {
         this.collisionDetector = collisionDetector;
+        this.random = random;
     }
 
     @Override
@@ -49,7 +54,7 @@ public class ObstacleManager implements IObstacleManager {
     }
 
     private void spawnObstacle(GameState state, double cameraY) {
-        boolean isWallSpike = Math.random() < 0.5;
+        boolean isWallSpike = random.nextDouble() < 0.5;
         double spawnY = cameraY - SPAWN_AHEAD;
         if (isWallSpike) {
             spawnWallSpike(state, spawnY);
@@ -59,7 +64,7 @@ public class ObstacleManager implements IObstacleManager {
     }
 
     private void spawnWallSpike(GameState state, double spawnY) {
-        String side = Math.random() < 0.5 ? "left" : "right";
+        String side = random.nextDouble() < 0.5 ? "left" : "right";
         double w = SPIKE_WIDTH;
         double h = SPIKE_HEIGHT;
         double x = "left".equals(side) ? WALL_WIDTH : CANVAS_WIDTH - WALL_WIDTH - w;

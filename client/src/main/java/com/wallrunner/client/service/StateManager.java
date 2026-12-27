@@ -2,11 +2,17 @@ package com.wallrunner.client.service;
 
 import com.wallrunner.shared.entity.GameState;
 import com.wallrunner.shared.entity.Player;
-import com.wallrunner.shared.physics.GamePhysics;
+import com.wallrunner.shared.physics.PhysicsEngine;
+import com.wallrunner.shared.event.GameEventBus;
+import com.wallrunner.shared.entity.Obstacle;
+import com.wallrunner.shared.entity.Collectible;
+import com.wallrunner.shared.entity.GameStateCopier;
+import java.util.ArrayList;
 
 import org.springframework.stereotype.Service;
 
 import java.util.Map;
+import java.util.List;
 import java.util.prefs.Preferences;
 
 /**
@@ -17,9 +23,11 @@ import java.util.prefs.Preferences;
  * - reconcile 同步权威状态中的所有玩家（添加缺失、更新已有、移除离线）。
  * - 本地玩家使用平滑插值校正，避免画面跳变；其他玩家直接覆盖。
  */
+@Deprecated(forRemoval = false)
 @Service
 public class StateManager implements IStateManager {
 
+    private final PhysicsEngine localPhysics = PhysicsEngine.createDefault(new GameEventBus());
     private GameState state = new GameState();
     private final Preferences prefs = Preferences.userNodeForPackage(StateManager.class);
     private String localPlayerId = "local";
@@ -44,7 +52,7 @@ public class StateManager implements IStateManager {
         double strokeWidth = prefs.getDouble("stroke_width", 0.6);
         local.setStrokeWidth(strokeWidth);
         state.getPlayers().put(localPlayerId, local);
-        GamePhysics.initState(state);
+        localPhysics.initState(state);
         state.setPhase("menu");
     }
 
@@ -65,7 +73,9 @@ public class StateManager implements IStateManager {
 
         state.setPhase(auth.getPhase());
         state.setFrames(auth.getFrames());
-        state.setObstacles(auth.getObstacles() != null ? new java.util.ArrayList<>(auth.getObstacles()) : new java.util.ArrayList<>());
+        List<Obstacle> obstaclesCopy = new ArrayList<>();
+        if (auth.getObstacles() != null) for (Obstacle o : auth.getObstacles()) obstaclesCopy.add(GameStateCopier.copyObstacle(o));
+        state.setObstacles(obstaclesCopy);
         state.setCameraY(auth.getCameraY());
         state.setCameraTargetY(auth.getCameraTargetY());
         state.setNextSpawnCameraY(auth.getNextSpawnCameraY());
@@ -74,7 +84,9 @@ public class StateManager implements IStateManager {
         state.setTimeBonusAccumulator(auth.getTimeBonusAccumulator());
 
         // 预留：同步可收集物、特效、难度
-        state.setCollectibles(auth.getCollectibles() != null ? new java.util.ArrayList<>(auth.getCollectibles()) : new java.util.ArrayList<>());
+        List<Collectible> collectiblesCopy = new ArrayList<>();
+        if (auth.getCollectibles() != null) for (Collectible c : auth.getCollectibles()) collectiblesCopy.add(GameStateCopier.copyCollectible(c));
+        state.setCollectibles(collectiblesCopy);
         state.setActiveEffects(auth.getActiveEffects() != null ? new java.util.ArrayList<>(auth.getActiveEffects()) : new java.util.ArrayList<>());
         state.setDifficultyLevel(auth.getDifficultyLevel());
         state.setDifficultyAccumulator(auth.getDifficultyAccumulator());
@@ -143,8 +155,8 @@ public class StateManager implements IStateManager {
         local.setLastPingTime(auth.getLastPingTime());
         local.setReturningToWall(auth.isReturningToWall());
         // 预留：同步扩展字段
-        local.setEffects(auth.getEffects());
-        local.setSkills(auth.getSkills());
+        local.setEffects(new ArrayList<>(auth.getEffects() != null ? auth.getEffects() : List.of()));
+        local.setSkills(new ArrayList<>(auth.getSkills() != null ? auth.getSkills() : List.of()));
         local.setActivePowerUp(auth.getActivePowerUp());
         local.setPowerUpTimer(auth.getPowerUpTimer());
         local.setCoinsCollected(auth.getCoinsCollected());
@@ -185,8 +197,8 @@ public class StateManager implements IStateManager {
         target.setLastPingTime(source.getLastPingTime());
         target.setReturningToWall(source.isReturningToWall());
         // 预留：同步扩展字段
-        target.setEffects(source.getEffects());
-        target.setSkills(source.getSkills());
+        target.setEffects(new ArrayList<>(source.getEffects() != null ? source.getEffects() : List.of()));
+        target.setSkills(new ArrayList<>(source.getSkills() != null ? source.getSkills() : List.of()));
         target.setActivePowerUp(source.getActivePowerUp());
         target.setPowerUpTimer(source.getPowerUpTimer());
         target.setCoinsCollected(source.getCoinsCollected());
@@ -196,43 +208,7 @@ public class StateManager implements IStateManager {
     }
 
     private Player clonePlayer(Player p) {
-        Player c = new Player(p.getId(), p.getName());
-        c.setFillColor(p.getFillColor());
-        c.setStrokeColor(p.getStrokeColor());
-        c.setStrokeWidth(p.getStrokeWidth());
-        c.setX(p.getX()); c.setY(p.getY());
-        c.setSide(p.getSide());
-        c.setJumping(p.isJumping());
-        c.setVy(p.getVy());
-        c.setWidth(p.getWidth()); c.setHeight(p.getHeight());
-        c.setActive(p.isActive());
-        c.setScore(p.getScore()); c.setBaseScore(p.getBaseScore()); c.setOfflinePreservedScore(p.getOfflinePreservedScore()); c.setLives(p.getLives());
-        c.setBlocked(p.isBlocked());
-        c.setCameraY(p.getCameraY()); c.setCameraTargetY(p.getCameraTargetY());
-        c.setPaused(p.isPaused());
-        c.setJoinOffsetY(p.getJoinOffsetY());
-        c.setTimeBonusScore(p.getTimeBonusScore());
-        c.setDisconnected(p.isDisconnected());
-        c.setInvincible(p.isInvincible());
-        c.setInvincibleTimer(p.getInvincibleTimer());
-        c.setRotationAngle(p.getRotationAngle());
-        c.setKnockedBack(p.isKnockedBack());
-        c.setKnockbackTimer(p.getKnockbackTimer());
-        c.setTargetRotation(p.getTargetRotation());
-        c.setHighScore(p.getHighScore());
-        c.setSpectator(p.isSpectator());
-        c.setLastPingTime(p.getLastPingTime());
-        c.setReturningToWall(p.isReturningToWall());
-        // 预留：复制扩展字段
-        c.setEffects(p.getEffects());
-        c.setSkills(p.getSkills());
-        c.setActivePowerUp(p.getActivePowerUp());
-        c.setPowerUpTimer(p.getPowerUpTimer());
-        c.setCoinsCollected(p.getCoinsCollected());
-        c.setComboCount(p.getComboCount());
-        c.setCollectibleType(p.getCollectibleType());
-        c.setCollectibleCount(p.getCollectibleCount());
-        return c;
+        return GameStateCopier.copyPlayer(p);
     }
 
     public void reset() {
