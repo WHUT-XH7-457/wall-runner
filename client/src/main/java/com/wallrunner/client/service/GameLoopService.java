@@ -1,52 +1,67 @@
 package com.wallrunner.client.service;
 
-import org.springframework.stereotype.Component;
-
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
 import javafx.util.Duration;
+import org.springframework.beans.factory.config.ConfigurableBeanFactory;
+import org.springframework.context.annotation.Scope;
+import org.springframework.stereotype.Component;
 
 import java.util.function.Consumer;
 
 /**
- * 基于 JavaFX Timeline 的游戏主循环，固定 120 FPS 时间步。
- *
- * 原则：仅做调度器，不触碰游戏状态。
+ * 基于 JavaFX Timeline 的 120 FPS 帧调度器；模拟固定步长与渲染由 FixedStepLoop 分离。
+ * 原型作用域保证每次进入游戏拥有独立 Timeline，退出场景 stop 后不再回调。
  */
 @Component
+@Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
 public class GameLoopService implements IGameLoop {
 
+    private static final double FRAME_SECONDS = 1.0 / 120.0;
     private final Timeline timeline;
+    private final FixedStepLoop fixedStepLoop = new FixedStepLoop(FRAME_SECONDS, 5);
     private Consumer<Double> onTick;
-    private long lastNano = 0;
+    private Runnable simulationStep;
+    private Runnable renderFrame;
 
     public GameLoopService() {
-        KeyFrame kf = new KeyFrame(Duration.millis(1000.0 / 120), e -> {
-            long now = System.nanoTime();
-            if (lastNano == 0) {
-                lastNano = now;
-                return;
-            }
-            double deltaMs = (now - lastNano) / 1_000_000.0;
-            lastNano = now;
-            if (onTick != null) {
-                onTick.accept(deltaMs);
+        KeyFrame kf = new KeyFrame(Duration.millis(1000.0 / 120.0), e -> {
+            if (simulationStep != null) {
+                fixedStepLoop.onFrame(System.nanoTime(), simulationStep, renderFrame != null ? renderFrame : () -> {});
+            } else if (onTick != null) {
+                onTick.accept(FRAME_SECONDS);
             }
         });
         timeline = new Timeline(kf);
         timeline.setCycleCount(Timeline.INDEFINITE);
     }
 
+    @Override
     public void setOnTick(Consumer<Double> callback) {
         this.onTick = callback;
+        this.simulationStep = null;
     }
 
+    @Override
+    public void setStepCallbacks(Runnable simulationStep, Runnable renderFrame) {
+        this.simulationStep = simulationStep;
+        this.renderFrame = renderFrame;
+        this.onTick = null;
+    }
+
+    @Override
     public void start() {
-        lastNano = 0;
+        fixedStepLoop.start();
         timeline.play();
     }
 
+    @Override
     public void stop() {
         timeline.stop();
+        fixedStepLoop.stop();
+    }
+
+    public boolean isRunning() {
+        return fixedStepLoop.isRunning();
     }
 }

@@ -107,11 +107,11 @@ public interface GameSession extends AutoCloseable {
 
 涉及：`client/controller/GameController.java`、`client/controller/MenuController.java`、`client/config/ClientSpringConfig.java`、`client/service/GameLoopService.java`、`client/engine/LocalPhysicsEngine.java`。
 
-- [ ] 新增 `client/session/GameSession`、`SessionStatus`、会话工厂和必要的适配器。
-- [ ] 先提取 SinglePlayerSession，再提取 DedicatedSession、RelayHostSession、RelayGuestSession；每次只迁移一种模式。
-- [ ] 将输入路由、状态同步、开始/暂停/结束等业务生命周期从 Controller 迁出。
-- [ ] 将静态 currentMode 替换为会话实例属性；检查 Spring Bean 作用域及 FXML 控制器创建方式。
-- [ ] Controller 仅负责 UI 绑定、输入转发和快照展示；退出时关闭会话并释放监听器。
+- [x] 新增 `client/session/GameSession`、`SessionStatus`、会话工厂和必要的适配器。
+- [x] 先提取 SinglePlayerSession，再提取 DedicatedSession、RelayHostSession、RelayGuestSession；每次只迁移一种模式。
+- [x] 将输入路由、状态同步、开始/暂停/结束等业务生命周期从 Controller 迁出。
+- [x] 将静态 currentMode 替换为会话实例属性；检查 Spring Bean 作用域及 FXML 控制器创建方式。
+- [x] Controller 仅负责 UI 绑定、输入转发和快照展示；退出时关闭会话并释放监听器。
 
 **验收：** 四种模式均可启动和退出；重复进入游戏不会累积定时器或监听器；模式切换无旧状态泄漏。
 

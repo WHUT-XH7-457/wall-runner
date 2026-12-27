@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wallrunner.shared.entity.GameState;
+import com.wallrunner.shared.snapshot.GameSnapshot;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -28,7 +29,7 @@ import java.util.function.Consumer;
  * - 单例模式，网络 I/O 与业务逻辑解耦。
  */
 @Service
-public class WebSocketClientService implements IWebSocketClient {
+public class WebSocketClientService implements IWebSocketClient, org.springframework.beans.factory.DisposableBean {
 
     private final ObjectMapper mapper = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -61,6 +62,8 @@ public class WebSocketClientService implements IWebSocketClient {
 
     // 回调
     private Consumer<GameState> onStateReceived;
+    private Consumer<StateEnvelope> onStateEnvelope;
+    private final java.util.concurrent.atomic.AtomicLong legacyStateSequence = new java.util.concurrent.atomic.AtomicLong(0);
     private Consumer<Map<String, Object>> onMessage;
     private final List<Map<String, Object>> pendingMessages = new ArrayList<>();
 
@@ -118,6 +121,13 @@ public class WebSocketClientService implements IWebSocketClient {
         }
     }
 
+    @Override
+    public void destroy() {
+        disconnect();
+        httpClient.close();
+    }
+
+    @Override
     public void disconnect() {
         stopHeartbeat();
         connected = false;
@@ -208,6 +218,16 @@ public class WebSocketClientService implements IWebSocketClient {
         send(msg);
     }
 
+    @Override
+    public void sendInput(String action, long sequence) {
+        Map<String, Object> msg = new java.util.HashMap<>();
+        msg.put("type", "input");
+        msg.put("action", action);
+        msg.put("playerId", myId != null ? myId : clientId);
+        if (sequence > 0) msg.put("sequence", sequence);
+        send(msg);
+    }
+
     public void sendInput(String action) {
         Map<String, Object> msg = new java.util.HashMap<>();
         msg.put("type", "input");
@@ -251,6 +271,21 @@ public class WebSocketClientService implements IWebSocketClient {
         }
     }
 
+    @Override
+    public void sendState(GameSnapshot snapshot, Map<String, Long> inputAcks) {
+        try {
+            String json = mapper.writeValueAsString(snapshot.toGameState());
+            Map<String, Object> msg = new java.util.LinkedHashMap<>();
+            msg.put("type", "state");
+            msg.put("payload", json);
+            msg.put("tick", snapshot.tick());
+            if (inputAcks != null && !inputAcks.isEmpty()) msg.put("inputAcks", inputAcks);
+            send(msg);
+        } catch (Exception e) {
+            System.err.println("[WS Client] Serialize snapshot failed: " + e.getMessage());
+        }
+    }
+
     public void send(Map<String, Object> msg) {
         if (!connected || webSocket == null) return;
         try {
@@ -262,6 +297,10 @@ public class WebSocketClientService implements IWebSocketClient {
     }
 
     public void setOnStateReceived(Consumer<GameState> callback) { this.onStateReceived = callback; }
+
+    public record StateEnvelope(GameState state, long tick, Map<String, Long> inputAcks) {}
+
+    public void setOnStateEnvelope(Consumer<StateEnvelope> callback) { this.onStateEnvelope = callback; }
 
     public void setOnMessage(Consumer<Map<String, Object>> callback) {
         this.onMessage = callback;
@@ -405,7 +444,7 @@ public class WebSocketClientService implements IWebSocketClient {
                 if ("ping".equals(type)) {
                     // 收到服务器 ping，立即回复 pong
                     sendPong();
-                } else if ("state".equals(type) && onStateReceived != null) {
+                } else if ("state".equals(type) && (onStateEnvelope != null || onStateReceived != null)) {
                     Object payload = msg.get("payload");
                     String payloadJson;
                     if (payload instanceof String) {
@@ -414,7 +453,20 @@ public class WebSocketClientService implements IWebSocketClient {
                         payloadJson = mapper.writeValueAsString(payload);
                     }
                     GameState state = mapper.readValue(payloadJson, GameState.class);
-                    onStateReceived.accept(state);
+                    if (onStateEnvelope != null) {
+                        long tick = msg.get("tick") instanceof Number n ? n.longValue() : legacyStateSequence.incrementAndGet();
+                        Map<String, Long> acks = new java.util.HashMap<>();
+                        if (msg.get("inputAcks") instanceof Map<?, ?> rawAcks) {
+                            for (Map.Entry<?, ?> e : rawAcks.entrySet()) {
+                                if (e.getKey() instanceof String k && e.getValue() instanceof Number n) {
+                                    acks.put(k, n.longValue());
+                                }
+                            }
+                        }
+                        onStateEnvelope.accept(new StateEnvelope(state, tick, acks));
+                    } else {
+                        onStateReceived.accept(state);
+                    }
                 } else if (onMessage != null) {
                     onMessage.accept(msg);
                 } else {

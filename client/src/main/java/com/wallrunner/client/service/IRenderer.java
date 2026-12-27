@@ -1,6 +1,7 @@
 package com.wallrunner.client.service;
 
 import com.wallrunner.shared.entity.GameState;
+import com.wallrunner.shared.snapshot.GameSnapshot;
 import javafx.scene.canvas.Canvas;
 
 /**
@@ -11,5 +12,8 @@ import javafx.scene.canvas.Canvas;
 public interface IRenderer {
     void bindCanvas(Canvas canvas);
     void render(GameState state, String mode, double renderCameraY, boolean showFps, String localPlayerId);
+    default void render(GameSnapshot snapshot, String mode, double renderCameraY, boolean showFps, String localPlayerId) {
+        render(snapshot != null ? snapshot.toGameState() : null, mode, renderCameraY, showFps, localPlayerId);
+    }
     void spawnJumpParticles(double x, double y, String side, double width, double height);
 }

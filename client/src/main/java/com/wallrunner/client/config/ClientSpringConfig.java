@@ -1,7 +1,9 @@
 package com.wallrunner.client.config;
 
 import org.springframework.context.annotation.ComponentScan;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import com.wallrunner.client.settings.ClientSettings;
 import org.springframework.context.annotation.PropertySource;
 
 /**
@@ -18,4 +20,8 @@ import org.springframework.context.annotation.PropertySource;
 @ComponentScan(basePackages = "com.wallrunner.client")
 @PropertySource("classpath:client.properties")
 public class ClientSpringConfig {
+    @Bean
+    public ClientSettings clientSettings() {
+        return new ClientSettings();
+    }
 }

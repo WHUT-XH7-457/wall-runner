@@ -1,7 +1,9 @@
 package com.wallrunner.client.controller;
 
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.prefs.Preferences;
 
 import com.wallrunner.client.ClientApplication;
@@ -12,9 +14,17 @@ import com.wallrunner.client.service.IInputHandler;
 import com.wallrunner.client.service.IRenderer;
 import com.wallrunner.client.service.IStateManager;
 import com.wallrunner.client.service.IWebSocketClient;
-import com.wallrunner.shared.constants.GameConstants;
-import com.wallrunner.shared.entity.GameState;
+import com.wallrunner.client.service.LeaderboardPresenter;
+import com.wallrunner.client.service.SpectatorSelector;
+import com.wallrunner.client.service.WebSocketClientService;
+import com.wallrunner.client.session.ClientGameSession;
+import com.wallrunner.client.session.GameSessionFactory;
+import com.wallrunner.client.session.SessionMode;
+import com.wallrunner.client.settings.ClientSettings;
+import com.wallrunner.shared.command.GameCommand;
 import com.wallrunner.shared.entity.Player;
+import com.wallrunner.shared.snapshot.GameSnapshot;
+import com.wallrunner.shared.snapshot.PlayerSnapshot;
 
 import javafx.application.Platform;
 import javafx.fxml.FXML;
@@ -29,24 +39,41 @@ import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.ConfigurableBeanFactory;
+import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
 
 /**
- * 游戏场景主控制器。
- *
- * 架构分层：
- * - 网络层 (WebSocketClientService): 收发消息
- * - 物理层 (StateManager + LocalPhysicsEngine): 本地状态与物理计算
- * - 渲染层 (Renderer): Canvas 绘制
- *
- * 核心原则：所有模式均运行本地物理，网络状态仅用于校正，确保画面流畅。
+ * 游戏场景 UI 控制器：只负责 FXML 绑定、输入转发和快照展示。
+ * 模式、模拟状态、输入预测、校正、插值与网络生命周期均归当前实例的 GameSession 所有。
  */
 @Component
-public class GameController {
+@Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
+public class GameController implements AutoCloseable {
 
+    /** 保留枚举类型供旧代码源码兼容；应用内部使用 SessionMode。 */
     public enum Mode { SINGLE, DEDICATED, RELAY_HOST, RELAY_GUEST }
-    private static Mode currentMode = Mode.SINGLE;
-    public static void setMode(Mode mode) { currentMode = mode; }
+
+    private static final AtomicReference<Mode> LEGACY_MODE = new AtomicReference<>(Mode.SINGLE);
+
+    @Deprecated
+    public static void setMode(Mode mode) {
+        LEGACY_MODE.set(mode != null ? mode : Mode.SINGLE);
+    }
+
+    static Mode consumeLegacyMode() {
+        return LEGACY_MODE.getAndSet(Mode.SINGLE);
+    }
+
+    public static SessionMode toSessionMode(Mode mode) {
+        return switch (mode != null ? mode : Mode.SINGLE) {
+            case SINGLE -> SessionMode.SINGLE;
+            case DEDICATED -> SessionMode.DEDICATED;
+            case RELAY_HOST -> SessionMode.RELAY_HOST;
+            case RELAY_GUEST -> SessionMode.RELAY_GUEST;
+        };
+    }
 
     @FXML private Canvas gameCanvas;
     @FXML private Button btnPause;
@@ -69,370 +96,286 @@ public class GameController {
     @FXML private VBox leaderboard;
     @FXML private HBox bottomHintBox;
     @FXML private Label bottomDeathHint;
-    @FXML private javafx.scene.control.Button bottomRespawnBtn;
+    @FXML private Button bottomRespawnBtn;
 
     private final IWebSocketClient ws;
-    private final IStateManager sm;
     private final IRenderer renderer;
     private final IInputHandler input;
     private final IGameLoop loop;
-    private final ILocalPhysicsEngine physics;
-    private final IPredictor predictor;
+    private final GameSessionFactory sessionFactory;
+    private final ClientSettings settings;
 
-    public GameController(IWebSocketClient ws, IStateManager sm, IRenderer renderer,
-                          IInputHandler input, IGameLoop loop,
-                          ILocalPhysicsEngine physics, IPredictor predictor) {
+    private SessionMode sessionMode = SessionMode.SINGLE;
+    private boolean explicitMode;
+    private ClientGameSession session;
+    private boolean paused;
+    private boolean initialized;
+    private boolean closed;
+    private boolean gameOverDismissed;
+    private final SpectatorSelector spectatorSelector = new SpectatorSelector();
+    private final LeaderboardPresenter leaderboardPresenter = new LeaderboardPresenter();
+
+    @Autowired
+    public GameController(IWebSocketClient ws, IRenderer renderer, IInputHandler input,
+                          IGameLoop loop, GameSessionFactory sessionFactory, ClientSettings settings) {
         this.ws = ws;
-        this.sm = sm;
         this.renderer = renderer;
         this.input = input;
         this.loop = loop;
-        this.physics = physics;
-        this.predictor = predictor;
+        this.sessionFactory = sessionFactory;
+        this.settings = settings;
     }
 
-    private boolean paused = false;
-    private boolean initialized = false;
-    private boolean settingsLoaded = false;
-    private String modeStr = "single";
-    private String spectatorTargetId = null;
+    /** 兼容旧的 7 参数直接实例化调用。 */
+    public GameController(IWebSocketClient ws, IStateManager sm, IRenderer renderer,
+                          IInputHandler input, IGameLoop loop,
+                          ILocalPhysicsEngine physics, IPredictor predictor) {
+        this(ws, renderer, input, loop, new GameSessionFactory(ws, new ClientSettings()), new ClientSettings());
+    }
 
-    // 动态UI元素
-    private javafx.scene.control.Button respawnBtn;
-    private javafx.scene.control.Label deathHintLabel;
+    public void setSessionMode(SessionMode mode) {
+        this.sessionMode = mode != null ? mode : SessionMode.SINGLE;
+        this.explicitMode = true;
+    }
 
-    // ===== 身份查询 =====
+    public ClientGameSession getSession() {
+        return session;
+    }
 
     private String localId() {
-        String myId = ws.getMyId();
-        return (myId != null && !myId.isEmpty()) ? myId : sm.getLocalPlayerId();
+        return session != null ? session.getLocalPlayerId() : smFallbackLocalId();
     }
 
-    private boolean isHost()     { return currentMode == Mode.RELAY_HOST; }
-    private boolean isGuest()    { return currentMode == Mode.DEDICATED || currentMode == Mode.RELAY_GUEST; }
-    private boolean isOffline()  { return currentMode == Mode.SINGLE; }
+    private String smFallbackLocalId() {
+        String myId = ws.getMyId();
+        return myId != null && !myId.isEmpty() ? myId : ws.getClientId();
+    }
 
-    // ===== 生命周期 =====
+    private boolean isHost() { return sessionMode == SessionMode.RELAY_HOST; }
+    private boolean isOffline() { return sessionMode == SessionMode.SINGLE; }
 
     @FXML
     private void initialize() {
+        if (!explicitMode) sessionMode = toSessionMode(consumeLegacyMode());
         renderer.bindCanvas(gameCanvas);
         disableButtonFocus();
         focusCanvas();
 
-        ws.setOnStateReceived(this::onState);
-        ws.setOnMessage(this::onMessage);
+        session = sessionFactory.create(sessionMode);
+        session.start();
+        bindNetworkCallbacks();
 
-        gameCanvas.addEventHandler(MouseEvent.MOUSE_CLICKED, e -> {
-            if (!initialized) return;
-            input.onCanvasClick();
-            gameCanvas.requestFocus();
-        });
-
-        modeStr = switch (currentMode) {
-            case SINGLE      -> "single";
-            case DEDICATED   -> "dedicated";
-            case RELAY_HOST  -> "relay_host";
-            case RELAY_GUEST -> "relay_guest";
-        };
-
-        sm.setLocalPlayerId(ws.getClientId());
-
-        if (isOffline() || isHost()) {
-            sm.initLocalState(ws.getPlayerName());
-            GameState s = sm.getState();
-            s.setPhase("menu");
-            s.setTimeBonusInterval(ws.getTimeBonusInterval());
-            s.setTimeBonusPoints(ws.getTimeBonusPoints());
+        if (gameCanvas != null) {
+            gameCanvas.addEventHandler(MouseEvent.MOUSE_CLICKED, e -> {
+                if (!initialized || closed) return;
+                input.onCanvasClick();
+                gameCanvas.requestFocus();
+            });
         }
-
         initConnStatus();
         initRoomDisplay();
         initLeaderboard();
         initDeathOverlay();
     }
 
-    private void initDeathOverlay() {
-        if (gameOverOverlay == null) return;
-
-        // 使用 FXML 中定义的底部提示组件
-        if (bottomRespawnBtn != null) {
-            bottomRespawnBtn.setOnAction(e -> onRestart());
+    private void bindNetworkCallbacks() {
+        if (ws instanceof WebSocketClientService concrete) {
+            ws.setOnStateReceived(null);
+            concrete.setOnStateEnvelope(env -> session.offerAuthoritativeState(env.state(), env.tick(), env.inputAcks()));
+        } else {
+            ws.setOnStateReceived(remote -> {
+                long tick = System.nanoTime();
+                session.offerAuthoritativeState(remote, tick, Map.of());
+            });
         }
+        ws.setOnMessage(this::onMessage);
+    }
+
+    private void initDeathOverlay() {
+        if (bottomRespawnBtn != null) bottomRespawnBtn.setOnAction(e -> onRestart());
     }
 
     public void onSceneReady(Scene scene) {
-        if (initialized) return;
+        if (initialized || closed) return;
         initialized = true;
         input.attach(scene);
         input.setOnAction(this::onAction);
         input.setOnSystem(this::onSystem);
         reloadKeys();
-        loop.setOnTick(this::onTick);
+        loop.setStepCallbacks(() -> session.tick(1.0 / 120.0), this::renderFrame);
         loop.start();
         focusCanvas();
     }
 
-    // ===== 每帧主循环 =====
-
-    private void onTick(double deltaMs) {
-        // 【修复】单人模式真正暂停：停止游戏运行
-        if (paused && isOffline()) return;
-
-        GameState state = sm.getState();
-        if (state == null) return;
-
-        physics.tick(state);
-
-        if (isHost()) {
-            ws.sendState(state);
-        }
-
-        Platform.runLater(() -> renderFrame(state));
-    }
-
-    private void renderFrame(GameState state) {
-        Player me = state.getPlayers().get(localId());
-        double camY;
-        if (spectatorTargetId != null) {
-            Player target = state.getPlayers().get(spectatorTargetId);
-            camY = (target != null && target.getCameraY() != 0) ? target.getCameraY() : state.getCameraY();
-        } else {
-            camY = (me != null && me.getCameraY() != 0) ? me.getCameraY() : state.getCameraY();
-        }
-        renderer.render(state, modeStr, camY, ws.isShowFps(), localId());
+    private void renderFrame() {
+        if (closed || session == null || gameCanvas == null) return;
+        GameSnapshot state = session.getSnapshot();
+        String lid = localId();
+        double camY = spectatorSelector.resolveCameraY(state, lid);
+        renderer.render(state, sessionMode.rendererKey(), camY, ws.isShowFps(), lid);
         updateLeaderboard(state);
+        updateLifecycleOverlays(state);
 
-        if (me != null && !me.isActive() && "playing".equals(state.getPhase())) {
-            showDeathUI(state);
-        } else if (!"gameover".equals(state.getPhase())) {
-            hideDeathUI();
+        if (spectatorSelector.targetId() != null) {
+            PlayerSnapshot target = state.players().get(spectatorSelector.targetId());
+            if (target != null) setHintText("旁观模式: 跟随 " + target.name() + " (按跳跃切换)");
         }
+    }
 
-        if (spectatorTargetId != null) {
-            Player target = state.getPlayers().get(spectatorTargetId);
-            if (target != null) {
-                showHint("旁观模式: 跟随 " + target.getName() + " (按跳跃切换)");
+    private void updateLifecycleOverlays(GameSnapshot state) {
+        PlayerSnapshot me = state.players().get(localId());
+        if ("gameover".equals(state.phase())) {
+            if (!gameOverDismissed) {
+                if (finalScoreLabel != null) {
+                    int score = me != null ? me.score() : 0;
+                    int high = me != null ? me.highScore() : 0;
+                    finalScoreLabel.setText("最终得分: " + score + (high > 0 ? " (最高分: " + high + ")" : ""));
+                }
+                if (gameOverOverlay != null) {
+                    gameOverOverlay.setVisible(true);
+                    gameOverOverlay.setManaged(true);
+                }
             }
+            return;
         }
-        if ("gameover".equals(state.getPhase())) {
-            showGameOver(state);
+        gameOverDismissed = false;
+        if (gameOverOverlay != null) {
+            gameOverOverlay.setVisible(false);
+            gameOverOverlay.setManaged(false);
         }
+        if (me != null && !me.active() && "playing".equals(state.phase())) showDeathUI(state);
+        else hideDeathUI();
     }
-
-    // ===== 网络状态校正 =====
-
-    private void onState(GameState remote) {
-        sm.reconcile(remote);
-    }
-
-    // ===== 用户输入 =====
 
     private void onAction(String action) {
-        if (paused) return;
-        GameState state = sm.getState();
-        if (state == null) return;
+        if (paused || closed || session == null || !"action".equals(action)) return;
+        GameSnapshot state = session.getSnapshot();
+        String lid = localId();
+        PlayerSnapshot me = state.players().get(lid);
+        String phase = state.phase();
 
-        String phase = state.getPhase();
-        if ("menu".equals(phase) || "gameover".equals(phase)) {
-            if (isOffline() || isHost()) {
-                physics.startGame(state);
-            } else {
-                ws.sendInput("start");
-            }
-            hideOverlays();
-        } else if ("playing".equals(phase)) {
-            Player me = state.getPlayers().get(localId());
-            if (me != null && !me.isActive()) {
-                // 死亡后自动进入旁观模式
-                if (spectatorTargetId == null) {
-                    enterSpectatorMode(state);
-                } else {
-                    switchSpectatorTarget(state);
-                }
-                return;
-            }
-            if (me != null && !me.isPaused()) {
-                if (isOffline() || isHost()) {
-                    physics.handleInput(me, "jump");
-                    renderer.spawnJumpParticles(me.getX(), me.getY(), me.getSide(), me.getWidth(), me.getHeight());
-                } else if (currentMode == Mode.DEDICATED) {
-                    ws.sendInput("jump");
-                    predictor.predict(state, localId(), "jump");
-                    renderer.spawnJumpParticles(me.getX(), me.getY(), me.getSide(), me.getWidth(), me.getHeight());
-                } else {
-                    ws.sendInput("jump");
-                }
-            } else if (me == null && isGuest()) {
-                ws.sendInput("jump");
-            }
+        if ("playing".equals(phase) && me != null && !me.active()) {
+            PlayerSnapshot target = spectatorSelector.cycle(state, lid);
+            showHint(target != null ? "旁观视角: " + target.name() : "无其他存活玩家可旁观");
+            return;
         }
+        String commandAction;
+        if ("menu".equals(phase) || "gameover".equals(phase)) {
+            commandAction = "start";
+            gameOverDismissed = true;
+            hideOverlays();
+        } else if (me == null || !me.paused()) {
+            commandAction = "jump";
+            if ((isOffline() || isHost() || session.isPredictionEnabled()) && me != null) {
+                renderer.spawnJumpParticles(me.x(), me.y(), me.side(), me.width(), me.height());
+            }
+        } else {
+            return;
+        }
+        session.submitInput(session.createCommand(commandAction));
     }
 
     private void onSystem(String cmd) {
         switch (cmd) {
             case "toggle_pause" -> onTogglePause();
             case "close_settings" -> onCloseSettings();
+            default -> { }
         }
     }
 
-    // ===== 网络消息分发 =====
-
     private void onMessage(Map<String, Object> msg) {
-        switch ((String) msg.get("type")) {
+        Object rawType = msg.get("type");
+        if (!(rawType instanceof String type) || session == null) return;
+        switch (type) {
             case "mode_confirmed" -> onModeConfirmed(msg);
-            case "room_created"   -> onRoomCreated(msg);
-            case "joined_room"    -> onJoinedRoom(msg);
-            case "player_joined"  -> onPlayerJoined(msg);
-            case "player_left"    -> onPlayerLeft(msg);
-            case "error"          -> onError(msg);
-            case "room_closed"    -> onRoomClosed();
-            case "input"          -> onRelayInput(msg);
+            case "room_created" -> onRoomCreated(msg);
+            case "joined_room" -> onJoinedRoom(msg);
+            case "player_joined" -> onPlayerJoined(msg);
+            case "player_left" -> {
+                if (msg.get("playerId") instanceof String pid) session.offerPlayerDisconnected(pid);
+            }
+            case "error" -> showHint("错误: " + msg.get("message"));
+            case "room_closed" -> {
+                session.resetAuthoritativeHistory();
+                showHint("房间已关闭");
+                setConnStatus("● 未连接", false);
+            }
+            case "input" -> onRelayInput(msg);
+            default -> { }
         }
     }
 
     private void onModeConfirmed(Map<String, Object> msg) {
-        String pid = (String) msg.get("playerId");
-        String fillColor = (String) msg.get("fillColor");
-        String strokeColor = (String) msg.get("strokeColor");
-        ws.setMyId(pid);
-        sm.setLocalPlayerId(pid);
-        if (fillColor != null && !fillColor.isEmpty()) {
-            ws.setFillColor(fillColor);
-            ws.setStrokeColor(strokeColor);
+        if (msg.get("playerId") instanceof String pid) {
+            ws.setMyId(pid);
+            session.confirmPlayerId(pid);
         }
-        if (isOffline() || isHost()) {
-            sm.initLocalState(ws.getPlayerName());
-        }
+        applyReplyColors(msg);
         setConnStatus("● 已连接", true);
     }
 
     private void onRoomCreated(Map<String, Object> msg) {
-        String rid = (String) msg.get("roomId");
-        String fillColor = (String) msg.get("fillColor");
-        String strokeColor = (String) msg.get("strokeColor");
-        String pid = (String) msg.get("playerId");
-        ws.setMyId(pid != null ? pid : ws.getClientId());
-        sm.setLocalPlayerId(pid != null ? pid : ws.getClientId());
-        ws.setCurrentRoomId(rid);
-        if (fillColor != null && !fillColor.isEmpty()) {
-            ws.setFillColor(fillColor);
-            ws.setStrokeColor(strokeColor);
-        }
-        Platform.runLater(() -> updateRoomDisplay(rid));
+        String rid = msg.get("roomId") instanceof String r ? r : null;
+        String pid = msg.get("playerId") instanceof String p ? p : ws.getClientId();
+        ws.setMyId(pid);
+        if (rid != null) ws.setCurrentRoomId(rid);
+        session.confirmPlayerId(pid);
+        applyReplyColors(msg);
+        if (rid != null) Platform.runLater(() -> updateRoomDisplay(rid));
         setConnStatus("● 已连接", true);
     }
 
     private void onJoinedRoom(Map<String, Object> msg) {
-        String rid = (String) msg.get("roomId");
-        String pid = (String) msg.get("playerId");
-        String fillColor = (String) msg.get("fillColor");
-        String strokeColor = (String) msg.get("strokeColor");
+        String rid = msg.get("roomId") instanceof String r ? r : null;
+        String pid = msg.get("playerId") instanceof String p ? p : ws.getClientId();
         ws.setMyId(pid);
-        ws.setCurrentRoomId(rid);
-        sm.setLocalPlayerId(pid);
-        if (fillColor != null && !fillColor.isEmpty()) {
-            ws.setFillColor(fillColor);
-            ws.setStrokeColor(strokeColor);
-        }
+        if (rid != null) ws.setCurrentRoomId(rid);
+        session.confirmPlayerId(pid);
+        applyReplyColors(msg);
         Platform.runLater(() -> {
-            if (roomIdDisplay != null) roomIdDisplay.setText("房间: " + rid);
+            if (rid != null && roomIdDisplay != null) roomIdDisplay.setText("房间: " + rid);
         });
         setConnStatus("● 已连接", true);
     }
 
+    private void applyReplyColors(Map<String, Object> msg) {
+        if (msg.get("fillColor") instanceof String fill && !fill.isEmpty()) {
+            ws.setFillColor(fill);
+            if (msg.get("strokeColor") instanceof String stroke) ws.setStrokeColor(stroke);
+        }
+    }
+
     private void onPlayerJoined(Map<String, Object> msg) {
-        String name = (String) msg.get("name");
-        String pid = (String) msg.get("playerId");
-        String fillColor = (String) msg.get("fillColor");
-        String strokeColor = (String) msg.get("strokeColor");
+        String name = msg.get("name") instanceof String s ? s : "玩家";
+        String pid = msg.get("playerId") instanceof String s ? s : null;
         showHint(name + " 加入了房间");
-        if (!isHost() || pid == null) return;
-
-        GameState state = sm.getState();
-        if (state == null) return;
-        if (!state.getPlayers().containsKey(pid)) {
-            Player joiner = new Player(pid, name);
-            if (fillColor != null && !fillColor.isEmpty()) {
-                joiner.setFillColor(fillColor);
-                joiner.setStrokeColor(strokeColor);
-            } else {
-                int colorIdx = Math.floorMod(pid.hashCode(), GameConstants.PLAYER_COLOR_PAIRS.length);
-                joiner.setFillColor(GameConstants.PLAYER_COLOR_PAIRS[colorIdx][0]);
-                joiner.setStrokeColor(GameConstants.PLAYER_COLOR_PAIRS[colorIdx][1]);
-            }
-            physics.initJoiningPlayer(state, joiner);
-            state.getPlayers().put(pid, joiner);
+        if (pid == null || session == null) return;
+        Player joiner = new Player(pid, name);
+        if (msg.get("fillColor") instanceof String fill && !fill.isEmpty()) {
+            joiner.setFillColor(fill);
+            if (msg.get("strokeColor") instanceof String stroke) joiner.setStrokeColor(stroke);
         }
-        ws.sendState(state);
-    }
-
-    private void onPlayerLeft(Map<String, Object> msg) {
-        String pid = (String) msg.get("playerId");
-        GameState state = sm.getState();
-        if (state != null && pid != null) {
-            Player p = state.getPlayers().get(pid);
-            if (p != null) p.setDisconnected(true);
-        }
-    }
-
-    private void onError(Map<String, Object> msg) {
-        showHint("错误: " + msg.get("message"));
-    }
-
-    private void onRoomClosed() {
-        showHint("房间已关闭");
-        setConnStatus("● 未连接", false);
+        session.offerPlayerJoined(joiner);
     }
 
     private void onRelayInput(Map<String, Object> msg) {
-        if (!isHost()) return;
-        String action = (String) msg.get("action");
-        String pid = (String) msg.getOrDefault("playerId", localId());
-        GameState state = sm.getState();
-        if (state == null) return;
-        Player p = state.getPlayers().get(pid);
-        if (p == null) return;
-
-        boolean changed = switch (action) {
-            case "start" -> {
-                if ("menu".equals(state.getPhase()) || "gameover".equals(state.getPhase())) {
-                    physics.startGame(state);
-                    yield true;
-                } else if ("playing".equals(state.getPhase())) {
-                    yield true;
-                }
-                yield false;
-            }
-            case "jump"    -> { physics.handleInput(p, "jump"); yield true; }
-            case "pause"   -> { p.setPaused(true); yield true; }
-            case "resume"  -> { p.setPaused(false); yield true; }
-            case "respawn" -> {
-                if (p != null && !p.isActive()) {
-                    physics.respawnPlayer(state, p);
-                    yield true;
-                }
-                yield false;
-            }
-            default -> false;
-        };
-
-        if (changed) ws.sendState(state);
+        if (!isHost() || !(msg.get("playerId") instanceof String pid) || !(msg.get("action") instanceof String action)) return;
+        long seq = msg.get("sequence") instanceof Number n ? n.longValue() : 0L;
+        session.offerRelayInput(new GameCommand(pid, action, Math.max(0L, seq), System.currentTimeMillis()));
     }
 
-    // ===== UI 与交互 =====
-
-    @FXML private void onTogglePause() {
-        if (!isPlaying()) return;
+    @FXML
+    private void onTogglePause() {
+        if (closed || session == null) return;
+        GameSnapshot s = session.getSnapshot();
+        if (!"playing".equals(s.phase()) && !paused) return;
         paused = !paused;
-        pauseOverlay.setVisible(paused);
-        pauseOverlay.setManaged(paused);
-
-        GameState state = sm.getState();
-        Player me = state != null ? state.getPlayers().get(localId()) : null;
-        boolean isDead = me != null && !me.isActive();
-
-        // 根据是否死亡调整暂停菜单内容
+        if (pauseOverlay != null) {
+            pauseOverlay.setVisible(paused);
+            pauseOverlay.setManaged(paused);
+        }
+        PlayerSnapshot me = s.players().get(localId());
+        boolean isDead = me != null && !me.active();
         if (isDead) {
             if (pauseTitle != null) pauseTitle.setText("你已死亡");
             if (pauseHint != null) pauseHint.setText("按暂停键可以重生或退出");
@@ -444,40 +387,16 @@ public class GameController {
             if (btnResumeGame != null) { btnResumeGame.setVisible(true); btnResumeGame.setManaged(true); }
             if (btnRespawn != null) { btnRespawn.setVisible(false); btnRespawn.setManaged(false); }
         }
-
-        hint.setText(paused ? "游戏已暂停（按 ESC 恢复）" : "按跳跃键 / 点击屏幕 / 触摸 来跳跃");
-
-        if (me != null && !isDead) me.setPaused(paused);
-
-        // 联机模式发送暂停/恢复消息（仅非死亡状态）
-        if (!isOffline() && !isDead) {
-            ws.sendInput(paused ? "pause" : "resume");
-        }
-
-        // 【修复】单人模式真正暂停：停止/恢复游戏循环
-        if (isOffline()) {
-            if (paused) {
-                loop.stop();
-            } else {
-                loop.start();
-                focusCanvas();
-            }
-        } else {
-            // 联机模式：暂停时停止本地循环（画面冻结），恢复时继续
-            if (!paused) {
-                loop.start();
-                focusCanvas();
-            }
-        }
+        if (hint != null) hint.setText(paused ? "游戏已暂停（按 ESC 恢复）" : "按跳跃键 / 点击屏幕 / 触摸 来跳跃");
+        session.submitInput(session.createCommand(paused ? "pause" : "resume"));
     }
 
-    @FXML private void onOpenSettings() {
-        // 【修复】设置本身有暂停功能：打开设置时暂停游戏
-        if (isPlaying() && !paused) {
-            onTogglePause();
-        }
+    @FXML
+    private void onOpenSettings() {
+        if (closed) return;
+        if (isPlaying() && !paused) onTogglePause();
         input.setSettingsOpen(true);
-        if (settingsOverlay != null && !settingsLoaded) {
+        if (settingsOverlay != null && settingsOverlay.getChildren().isEmpty()) {
             try {
                 FXMLLoader loader = new FXMLLoader(getClass().getResource("/com/wallrunner/client/view/settings.fxml"));
                 loader.setControllerFactory(ClientApplication.getContext()::getBean);
@@ -485,11 +404,9 @@ public class GameController {
                 SettingsController sc = loader.getController();
                 sc.setOnClose(this::onCloseSettings);
                 settingsOverlay.getChildren().add(root);
-                settingsLoaded = true;
             } catch (Exception e) {
-                e.printStackTrace();
                 input.setSettingsOpen(false);
-                // 如果打开设置前是暂停状态，保持暂停
+                showHint("设置面板加载失败");
                 return;
             }
         }
@@ -506,82 +423,40 @@ public class GameController {
         }
         input.setSettingsOpen(false);
         reloadKeys();
-        // 【修复】关闭设置时恢复游戏（如果当前是暂停状态）
-        if (paused && isPlaying()) {
-            onTogglePause(); // 恢复游戏
-        }
+        if (paused && isPlaying()) onTogglePause();
     }
 
-    @FXML private void onReturnToMenu() {
-        // 弹出确认框
+    @FXML
+    private void onReturnToMenu() {
         javafx.scene.control.Alert confirm = new javafx.scene.control.Alert(
                 javafx.scene.control.Alert.AlertType.CONFIRMATION);
         confirm.setTitle("确认返回");
         confirm.setHeaderText(null);
         confirm.setContentText("确定要返回主菜单吗？当前游戏进度将丢失。");
-        confirm.getButtonTypes().setAll(
-                javafx.scene.control.ButtonType.YES,
-                javafx.scene.control.ButtonType.NO);
+        confirm.getButtonTypes().setAll(javafx.scene.control.ButtonType.YES, javafx.scene.control.ButtonType.NO);
         confirm.showAndWait().ifPresent(response -> {
             if (response == javafx.scene.control.ButtonType.YES) {
                 loop.stop();
-                // 发送断开通知给服务器，让服务器正确标记为离线
-                ws.sendDisconnect();
-                sm.reset();
-                spectatorTargetId = null;
-                currentMode = Mode.SINGLE;
-                paused = false;
-                initialized = false;
+                if (!isOffline()) ws.sendDisconnect();
+                close();
                 ClientApplication.switchScene("/com/wallrunner/client/view/menu.fxml");
             }
         });
     }
 
-    /**
-     * 完全死亡后重生（lives <= 0 → spectator → 手动触发）。
-     *
-     * 触发场景：
-     * - 单人模式：gameover 后点击"重新开始"。
-     * - 多人模式：死亡后按暂停键选择重生。
-     *
-     * 机制要点（与 DeathSystem.respawnPlayer 的"丢心复活"区分）：
-     * - 重置分数：score = 0, baseScore = 0，高度重新累计。
-     * - 重生位置 = 最末端活跃玩家的 Y + 300（即该玩家高度数值 -30）。
-     * - joinOffsetY 同步重置到重生位置，确保高度从该点重新开始计算。
-     */
-    @FXML private void onRestart() {
-        // 【修复】脱离暂停状态，确保重生后游戏继续运行
+    @FXML
+    private void onRestart() {
+        if (closed || session == null) return;
         paused = false;
-        pauseOverlay.setVisible(false);
-        pauseOverlay.setManaged(false);
-        gameOverOverlay.setVisible(false);
-        gameOverOverlay.setManaged(false);
-        spectatorTargetId = null;
-        GameState state = sm.getState();
-        Player me = state != null ? state.getPlayers().get(localId()) : null;
-        // 保存最高分（如果当前分数超过历史最高分）
-        if (me != null && me.getScore() > me.getHighScore()) {
-            me.setHighScore(me.getScore());
-        }
-
-        // 多人模式下通知权威方进行重生（ Dedicated / Relay 均通过 sendInput 走服务器转发）
-        if (!isOffline()) {
-            ws.sendInput("respawn");
-        }
-
-        // 离线或主机模式下本地立即执行重生；客机则等待权威状态同步
-        if (isOffline() || isHost()) {
-            if (me != null) {
-                physics.respawnPlayer(state, me);
-            }
-        }
-
+        if (pauseOverlay != null) { pauseOverlay.setVisible(false); pauseOverlay.setManaged(false); }
+        gameOverDismissed = true;
+        if (gameOverOverlay != null) { gameOverOverlay.setVisible(false); gameOverOverlay.setManaged(false); }
+        spectatorSelector.reset();
         hideDeathUI();
+        session.submitInput(session.createCommand("respawn"));
         loop.start();
         focusCanvas();
     }
-
-    // ===== 初始化与辅助 =====
 
     private void disableButtonFocus() {
         if (btnPause != null) btnPause.setFocusTraversable(false);
@@ -591,7 +466,7 @@ public class GameController {
 
     private void focusCanvas() {
         Platform.runLater(() -> {
-            if (gameCanvas != null) {
+            if (!closed && gameCanvas != null) {
                 gameCanvas.setFocusTraversable(true);
                 gameCanvas.requestFocus();
             }
@@ -599,25 +474,22 @@ public class GameController {
     }
 
     private void initConnStatus() {
-        if (connStatus == null) return;
-        switch (currentMode) {
-            case SINGLE      -> setConnStatus("本地游戏", false);
-            case DEDICATED   -> setConnStatus(ws.isConnected() ? "● 已连接" : "● 未连接", ws.isConnected());
+        switch (sessionMode) {
+            case SINGLE -> setConnStatus("本地游戏", false);
+            case DEDICATED -> setConnStatus(ws.isConnected() ? "● 已连接" : "● 未连接", ws.isConnected());
             case RELAY_HOST, RELAY_GUEST -> setConnStatus(ws.isConnected() ? "● 已连接" : "● 连接中...", ws.isConnected());
         }
     }
 
     private void initRoomDisplay() {
-        if (roomIdDisplay == null) return;
         String rid = ws.getCurrentRoomId();
         if (rid != null && !rid.isEmpty()) updateRoomDisplay(rid);
     }
 
     private void updateRoomDisplay(String rid) {
         if (roomIdDisplay == null) return;
-        boolean host = isHost();
-        roomIdDisplay.setText("房间: " + rid + (host ? "  (点击复制)" : ""));
-        if (host) {
+        roomIdDisplay.setText("房间: " + rid + (isHost() ? "  (点击复制)" : ""));
+        if (isHost()) {
             roomIdDisplay.setOnMouseClicked(e -> {
                 javafx.scene.input.Clipboard cb = javafx.scene.input.Clipboard.getSystemClipboard();
                 javafx.scene.input.ClipboardContent cc = new javafx.scene.input.ClipboardContent();
@@ -637,161 +509,92 @@ public class GameController {
 
     private void reloadKeys() {
         Preferences prefs = Preferences.userNodeForPackage(SettingsController.class);
-        String keysStr = prefs.get("jump_keys", "SPACE");
-        Set<KeyCode> keys = new java.util.LinkedHashSet<>();
-        if (keysStr != null && !keysStr.isEmpty()) {
-            for (String k : keysStr.split(",")) {
-                try { keys.add(KeyCode.valueOf(k.trim())); } catch (IllegalArgumentException ignored) {}
+        input.setJumpKeys(parseJumpKeys(prefs.get("jump_keys", settings.getJumpKeys())));
+    }
+
+    static Set<KeyCode> parseJumpKeys(String value) {
+        Set<KeyCode> keys = new LinkedHashSet<>();
+        if (value != null) {
+            for (String k : value.split(",")) {
+                try { keys.add(KeyCode.valueOf(k.trim())); } catch (IllegalArgumentException ignored) { }
             }
         }
         if (keys.isEmpty()) keys.add(KeyCode.SPACE);
-        input.setJumpKeys(keys);
+        return keys;
     }
 
     private void hideOverlays() {
         Platform.runLater(() -> {
-            pauseOverlay.setVisible(false); pauseOverlay.setManaged(false);
-            gameOverOverlay.setVisible(false); gameOverOverlay.setManaged(false);
+            if (pauseOverlay != null) { pauseOverlay.setVisible(false); pauseOverlay.setManaged(false); }
+            if (gameOverOverlay != null) { gameOverOverlay.setVisible(false); gameOverOverlay.setManaged(false); }
         });
     }
 
-    private void updateLeaderboard(GameState state) {
+    private void updateLeaderboard(GameSnapshot state) {
         if (lbList == null) return;
+        var rows = leaderboardPresenter.buildRows(state, localId(), isOffline(), System.currentTimeMillis());
+        leaderboard.setVisible(!rows.isEmpty());
+        leaderboard.setManaged(!rows.isEmpty());
         lbList.getChildren().clear();
-        var allPlayers = state.getPlayers().values().stream().toList();
-        if (isOffline() || allPlayers.size() <= 1) {
-            if (leaderboard != null) { leaderboard.setVisible(false); leaderboard.setManaged(false); }
-            return;
+        for (var row : rows) {
+            Label label = new Label(row.text());
+            label.setStyle(row.style());
+            lbList.getChildren().add(label);
         }
-        if (leaderboard != null) { leaderboard.setVisible(true); leaderboard.setManaged(true); }
-        String myId = localId();
-        long now = System.currentTimeMillis();
-        allPlayers.stream().sorted((a, b) -> Integer.compare(b.getScore(), a.getScore())).forEach(p -> {
-            // 离线超过1分钟的玩家：不显示在排行榜上（但保留数据）
-            if (p.isDisconnected() && p.getOfflineTime() > 0 && (now - p.getOfflineTime()) > 60000) {
-                return; // 跳过超过1分钟的离线玩家
-            }
-
-            StringBuilder text = new StringBuilder();
-            text.append(p.getName()).append(": ").append(p.getScore());
-            if (p.isPaused() && !p.isDisconnected()) text.append(" (暂停)");
-            if (p.isDisconnected()) text.append(" [离线]");
-            if (!p.isActive()) text.append(" [死亡]");
-            Label lbl = new Label(text.toString());
-            StringBuilder style = new StringBuilder("-fx-text-fill: ").append(p.getFillColor()).append("; -fx-font-size: 12px;");
-            if (p.getId().equals(myId)) style.append(" -fx-font-weight: bold;");
-
-            // 死亡玩家：删除线
-            if (!p.isActive()) style.append(" -fx-strikethrough: true;");
-
-            // 离线玩家：半透明（保留死亡玩家的删除线）
-            if (p.isDisconnected()) {
-                style.append(" -fx-opacity: 0.4;");
-            } else if (!p.isActive()) {
-                style.append(" -fx-opacity: 0.6;");
-            } else if (p.isPaused()) {
-                style.append(" -fx-opacity: 0.7; -fx-font-style: italic;");
-            }
-            lbl.setStyle(style.toString());
-            lbList.getChildren().add(lbl);
-        });
     }
 
-    private void showGameOver(GameState state) {
-        loop.stop();
-        Player me = state.getPlayers().get(localId());
-        int score = me != null ? me.getScore() : 0;
-        int high = me != null ? me.getHighScore() : 0;
-        String text = "最终得分: " + score;
-        if (high > 0) text += " (最高分: " + high + ")";
-        finalScoreLabel.setText(text);
-        if (respawnBtn != null) { respawnBtn.setVisible(false); respawnBtn.setManaged(false); }
-        if (deathHintLabel != null) { deathHintLabel.setVisible(false); deathHintLabel.setManaged(false); }
-        gameOverOverlay.setVisible(true);
-        gameOverOverlay.setManaged(true);
-    }
-
-    private void showDeathUI(GameState state) {
-        Player me = state.getPlayers().get(localId());
+    private void showDeathUI(GameSnapshot state) {
+        PlayerSnapshot me = state.players().get(localId());
         if (me == null) return;
-        int score = me.getScore();
-        int high = me.getHighScore();
-        String text = "你已死亡! 得分: " + score;
-        if (high > 0 && score < high) text += " (最高: " + high + ")";
-        finalScoreLabel.setText(text);
-        // 使用底部提示区域显示提示和重生按钮
-        if (bottomDeathHint != null) {
-            bottomDeathHint.setText("按暂停键可以重生或退出");
-            bottomDeathHint.setVisible(true);
+        if (finalScoreLabel != null) {
+            finalScoreLabel.setText("你已死亡! 得分: " + me.score() + (me.highScore() > 0 && me.score() < me.highScore()
+                    ? " (最高: " + me.highScore() + ")" : ""));
         }
-        if (bottomRespawnBtn != null) {
-            bottomRespawnBtn.setVisible(true);
-            bottomRespawnBtn.setManaged(true);
-        }
-        if (bottomHintBox != null) {
-            bottomHintBox.setVisible(true);
-            bottomHintBox.setManaged(true);
-        }
-        // 游戏结束遮罩不显示
-        gameOverOverlay.setVisible(false);
-        gameOverOverlay.setManaged(false);
+        if (bottomDeathHint != null) { bottomDeathHint.setText("按暂停键可以重生或退出"); bottomDeathHint.setVisible(true); }
+        if (bottomRespawnBtn != null) { bottomRespawnBtn.setVisible(true); bottomRespawnBtn.setManaged(true); }
+        if (bottomHintBox != null) { bottomHintBox.setVisible(true); bottomHintBox.setManaged(true); }
     }
 
     private void hideDeathUI() {
-        GameState currentState = sm.getState();
-        if (gameOverOverlay != null && gameOverOverlay.isVisible() && currentState != null && !"gameover".equals(currentState.getPhase())) {
-            gameOverOverlay.setVisible(false);
-            gameOverOverlay.setManaged(false);
-        }
-        if (respawnBtn != null) { respawnBtn.setVisible(false); respawnBtn.setManaged(false); }
-        if (deathHintLabel != null) { deathHintLabel.setVisible(false); deathHintLabel.setManaged(false); }
-    }
-
-    private void enterSpectatorMode(GameState state) {
-        for (Player p : state.getPlayers().values()) {
-            if (p.isActive() && !p.getId().equals(localId())) {
-                spectatorTargetId = p.getId();
-                showHint("进入旁观模式，跟随 " + p.getName());
-                return;
-            }
-        }
-        showHint("无其他存活玩家可旁观");
-    }
-
-    private void switchSpectatorTarget(GameState state) {
-        var activePlayers = state.getPlayers().values().stream()
-                .filter(p -> p.isActive() && !p.getId().equals(localId()))
-                .toList();
-        if (activePlayers.isEmpty()) {
-            showHint("无其他存活玩家");
-            return;
-        }
-        int currentIdx = -1;
-        for (int i = 0; i < activePlayers.size(); i++) {
-            if (activePlayers.get(i).getId().equals(spectatorTargetId)) {
-                currentIdx = i;
-                break;
-            }
-        }
-        int nextIdx = (currentIdx + 1) % activePlayers.size();
-        spectatorTargetId = activePlayers.get(nextIdx).getId();
-        showHint("切换至 " + activePlayers.get(nextIdx).getName());
+        if (bottomDeathHint != null) bottomDeathHint.setVisible(false);
+        if (bottomRespawnBtn != null) { bottomRespawnBtn.setVisible(false); bottomRespawnBtn.setManaged(false); }
+        if (bottomHintBox != null) { bottomHintBox.setVisible(false); bottomHintBox.setManaged(false); }
     }
 
     private boolean isPlaying() {
-        GameState s = sm.getState();
-        return s != null && "playing".equals(s.getPhase());
+        return session != null && "playing".equals(session.getSnapshot().phase());
     }
 
     private void setConnStatus(String text, boolean ok) {
         if (connStatus == null) return;
         Platform.runLater(() -> {
+            if (closed) return;
             connStatus.setText(text);
             connStatus.setStyle("-fx-text-fill: " + (ok ? "#4ecca3" : "#ff6b6b") + ";");
         });
     }
 
     private void showHint(String text) {
-        Platform.runLater(() -> { if (hint != null) hint.setText(text); });
+        Platform.runLater(() -> setHintText(text));
+    }
+
+    private void setHintText(String text) {
+        if (!closed && hint != null) hint.setText(text);
+    }
+
+    @Override
+    public void close() {
+        if (closed) return;
+        closed = true;
+        loop.stop();
+        if (session != null) session.close();
+        input.setOnAction(null);
+        input.setOnSystem(null);
+        input.detach();
+        if (input instanceof com.wallrunner.client.service.InputService concreteInput) concreteInput.clearCallbacks();
+        ws.setOnMessage(null);
+        ws.setOnStateReceived(null);
+        if (ws instanceof WebSocketClientService concrete) concrete.setOnStateEnvelope(null);
+        if (renderer instanceof com.wallrunner.client.service.Renderer concreteRenderer) concreteRenderer.clearEffects();
     }
 }

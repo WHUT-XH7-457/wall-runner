@@ -48,6 +48,12 @@ public class Predictor implements IPredictor {
         return predicted;
     }
 
+    public void applyToWorkingCopy(GameState workingState, String playerId, String inputType) {
+        if (workingState == null) return;
+        Player p = workingState.getPlayers().get(playerId);
+        if (p != null) applyJumpStep(p, inputType);
+    }
+
     private void applyJumpStep(Player player, String inputType) {
         physics.handleInput(player, inputType);
         player.setVy(player.getVy() + GRAVITY);

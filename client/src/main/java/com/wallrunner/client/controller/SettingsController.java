@@ -4,6 +4,8 @@ import com.wallrunner.client.ClientApplication;
 import com.wallrunner.client.service.IWebSocketClient;
 import javafx.application.Platform;
 
+import org.springframework.beans.factory.config.ConfigurableBeanFactory;
+import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
 import javafx.fxml.FXML;
 import javafx.scene.control.*;
@@ -27,6 +29,7 @@ import java.util.prefs.Preferences;
  * - 预留：主题切换（深色/浅色）接口。
  */
 @Component
+@Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
 public class SettingsController {
 
     @FXML private TextField nameField;

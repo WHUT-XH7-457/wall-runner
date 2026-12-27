@@ -11,6 +11,7 @@ import java.util.function.Consumer;
  */
 public interface IInputHandler {
     void attach(Scene scene);
+    default void detach() {}
     void setOnAction(Consumer<String> callback);
     void setOnSystem(Consumer<String> callback);
     void setSettingsOpen(boolean open);

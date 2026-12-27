@@ -26,11 +26,16 @@ import com.wallrunner.shared.entity.Player;
  * UML 建模意义：ICollectibleManager 的具体实现。
  */
 public class CollectibleManager implements ICollectibleManager {
-    private final Random random = new Random();
+    private final Random random;
     private final ICollisionDetector collisionDetector;
 
     public CollectibleManager(ICollisionDetector collisionDetector) {
+        this(collisionDetector, new Random());
+    }
+
+    public CollectibleManager(ICollisionDetector collisionDetector, Random random) {
         this.collisionDetector = collisionDetector;
+        this.random = java.util.Objects.requireNonNull(random);
     }
 
     @Override

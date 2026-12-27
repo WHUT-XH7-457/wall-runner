@@ -11,7 +11,10 @@ import javafx.scene.paint.Color;
 import javafx.scene.text.Font;
 import javafx.scene.text.TextAlignment;
 
+import org.springframework.beans.factory.config.ConfigurableBeanFactory;
+import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
+import com.wallrunner.shared.snapshot.GameSnapshot;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -26,6 +29,7 @@ import java.util.List;
  * - 预留：可收集物渲染、特效渲染、技能可视化。
  */
 @Component
+@Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
 public class Renderer implements IRenderer {
 
     private Canvas canvas;
@@ -106,6 +110,15 @@ public class Renderer implements IRenderer {
             gc.fillOval(p.x - p.size, sy - p.size, p.size * 2, p.size * 2);
         }
         gc.setGlobalAlpha(1.0);
+    }
+
+    @Override
+    public void render(GameSnapshot snapshot, String mode, double renderCameraY, boolean showFps, String localPlayerId) {
+        render(snapshot != null ? snapshot.toGameState() : null, mode, renderCameraY, showFps, localPlayerId);
+    }
+
+    public void clearEffects() {
+        particles.clear();
     }
 
     private void drawWalls(double cameraY) {

@@ -19,7 +19,7 @@ import javafx.scene.input.ClipboardContent;
  * 职责：
  * - 处理用户事件与服务调用。
  * - 保存玩家名字到 Preferences。
- * - 所有模式切换必须先 setMode 再 switchScene，确保 GameController 读取正确模式。
+ * - 所有模式通过 switchScene(path, SessionMode) 显式传给新会话控制器，不共享静态模式字段。
  */
 @Component
 public class MenuController {
@@ -87,8 +87,7 @@ public class MenuController {
     private void onSinglePlayer() {
         saveName();
         setButtonsDisabled(true);
-        GameController.setMode(GameController.Mode.SINGLE);
-        ClientApplication.switchScene("/com/wallrunner/client/view/game.fxml");
+        ClientApplication.switchScene("/com/wallrunner/client/view/game.fxml", com.wallrunner.client.session.SessionMode.SINGLE);
     }
 
     @FXML
@@ -109,8 +108,7 @@ public class MenuController {
             }
         }
         wsService.joinDedicated(getName());
-        GameController.setMode(GameController.Mode.DEDICATED);
-        ClientApplication.switchScene("/com/wallrunner/client/view/game.fxml");
+        ClientApplication.switchScene("/com/wallrunner/client/view/game.fxml", com.wallrunner.client.session.SessionMode.DEDICATED);
     }
 
     @FXML
@@ -135,8 +133,7 @@ public class MenuController {
             }
         }
         wsService.createRoom(getName(), customId.isEmpty() ? null : customId);
-        GameController.setMode(GameController.Mode.RELAY_HOST);
-        ClientApplication.switchScene("/com/wallrunner/client/view/game.fxml");
+        ClientApplication.switchScene("/com/wallrunner/client/view/game.fxml", com.wallrunner.client.session.SessionMode.RELAY_HOST);
     }
 
     @FXML
@@ -165,8 +162,7 @@ public class MenuController {
             }
         }
         wsService.joinRoom(roomId, getName());
-        GameController.setMode(GameController.Mode.RELAY_GUEST);
-        ClientApplication.switchScene("/com/wallrunner/client/view/game.fxml");
+        ClientApplication.switchScene("/com/wallrunner/client/view/game.fxml", com.wallrunner.client.session.SessionMode.RELAY_GUEST);
     }
 
     @FXML

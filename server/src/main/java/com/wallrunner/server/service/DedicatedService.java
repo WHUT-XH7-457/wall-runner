@@ -252,6 +252,7 @@ public class DedicatedService implements IDedicatedService {
     }
 
     private final Map<String, Integer> broadcastCounters = new ConcurrentHashMap<>();
+    private final Map<String, Long> stateBroadcastSequence = new ConcurrentHashMap<>();
 
     private void sendPing(String roomId, String playerId) {
         Map<String, Object> ping = Map.of("type", "ping", "roomId", roomId,
@@ -287,7 +288,11 @@ public class DedicatedService implements IDedicatedService {
     private void broadcastState(String roomId, GameState state) {
         try {
             String payloadJson = objectMapper.writeValueAsString(state);
-            String json = objectMapper.writeValueAsString(Map.of("type", "state", "payload", payloadJson));
+            Map<String, Object> envelope = new java.util.LinkedHashMap<>();
+            envelope.put("type", "state");
+            envelope.put("payload", payloadJson);
+            envelope.put("tick", stateBroadcastSequence.compute(roomId, (k, v) -> v == null ? 1L : v + 1L));
+            String json = objectMapper.writeValueAsString(envelope);
             TextMessage tm = new TextMessage(json);
             for (WebSocketSession s : sessionManager.getAllSessions().values()) {
                 if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()) {
