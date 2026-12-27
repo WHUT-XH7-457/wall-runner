@@ -16,7 +16,7 @@
 
 | type | 必填字段 | 可选字段（默认值） | 权限与处理 |
 |---|---|---|---|
-| `mode_select` | `type`, `mode` (`dedicated` 或 `relay`) | `name` (`"玩家"`, ≤64), `clientId` (仅元数据, ≤128), `role` (relay 必填 `create`/`join`), `roomId` (join 必填, ≤64, `[A-Za-z0-9-]`), `fillColor`/`strokeColor` (成对 `#RRGGBB`) | 一个 WS 连接同一时刻只能绑定一个房间；重复 `mode_select` 拒绝。玩家身份绑定为 `session.getId()`，忽略 `clientId` 作为身份。 |
+| `mode_select` | `type`, `mode` (`dedicated` 或 `relay`) | `name` (`"玩家"`, ≤64), `clientId` (仅元数据, ≤128), `role` (relay 必填 `create`/`join`), `roomId` (join 必填, ≤64, `[A-Za-z0-9-]`), `fillColor`/`strokeColor` (成对 `#RRGGBB`), `resumePlayerId`+`resumeToken`（成对可选，重连凭证） | 一个 WS 连接同一时刻只能绑定一个房间；重复 `mode_select` 拒绝。玩家身份绑定为 `session.getId()`，忽略 `clientId` 作为身份。 |
 | `input` | `type`, `action` (`jump`/`start`/`pause`/`resume`/`respawn`) | `playerId`（若提供必须与绑定身份一致）, `sequence` (≥0), `roomId`（若提供必须与绑定房间一致）, `timestamp` (≥0) | 必须已加入房间且玩家未标记离线；跨房间、伪造 `playerId` 拒绝并回 `error`。Dedicated 进入有界队列；Relay 非房主转发房主并写入权威 `playerId`，房主输入本地处理。 |
 | `state` | `type`, `payload`（GameState JSON 字符串，或兼容对象） | `tick` (≥0), `inputAcks` (map, ≤64 项), `roomId` | 仅 Relay 房主（`roomHosts[roomId] == session.id`）可发布；其余发送者拒绝且不转发。 |
 | `ping` | `type` | `clientId`, `playerId`, `roomId`, `timestamp` | 若会话已绑定，仅刷新绑定玩家的心跳时间/在线状态；始终向当前发送会话回 `{"type":"pong"}`。 |
@@ -58,3 +58,12 @@
 3. `state.inputAcks`：`playerId -> 已处理最大输入序号` 的不可变映射快照。
 4. `room_created.playerId` 与 `mode_confirmed.roomId`：补齐客户端身份与房间上下文，旧代码用 `contains`/可选读取时完全兼容。
 5. `version`：可选协议版本标记。
+6. `resumePlayerId` / `resumeToken`（请求）与 `resumeToken`（确认响应）：可选重连凭证，不破坏旧客户端字段。服务端只存凭证的 SHA-256 哈希，TTL 120 秒；每次成功加入/重连轮换新 token，旧 token 立即失效。仅当目标玩家处于离线状态（无其他在线 WS 会话占用）且哈希匹配时允许绑定回原 `playerId`，否则拒绝。显式 `disconnect` 消息会吊销 token；普通 socket 意外关闭保留 120 秒重连窗口。
+
+## 5. 权威模拟、序列确认与重连语义
+
+- Dedicated 所有状态写入（加入、重连恢复、输入、暂停、心跳超时、离线标记与 120s 离线实体回收）通过任务/命令队列进入 `GameSimulation`，仅由模拟写线程在 `tick` 中执行；`getGameState()` 返回深拷贝副本。
+- 客户端输入携带 `sequence`；服务端在模拟线程消费后记录 `playerId -> 最大已处理序列号` 并放入 `state.inputAcks` 广播。重复/迟到序列号在模拟端去重。
+- 客户端 `StateReconciler` 收到新权威快照时恢复权威世界、删除 `sequence <= ack` 的历史，重放剩余未确认 `jump` 命令；对端不提供 ack 时保守清空历史。远端玩家位置按 `SnapshotInterpolator` 在 50ms 插值延迟下平滑插值（默认上限 30 条历史）。
+- 重连或房间切换时客户端调用 `resetAuthoritativeHistory()` 清空旧插值缓冲与输入历史，允许接受新的 tick 序列；`reset` 调用之后到达的新快照不会被延迟清理误删。
+

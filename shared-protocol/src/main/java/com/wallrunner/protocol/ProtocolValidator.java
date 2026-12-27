@@ -18,6 +18,7 @@ public class ProtocolValidator {
         else if (message instanceof StateMessage m) validateState(m, deepStateValidation);
         else if (message instanceof PingMessage m) {
             maxLen(m.clientId(), ProtocolLimits.MAX_CLIENT_ID_CHARS, "clientId");
+
             maxLen(m.playerId(), ProtocolLimits.MAX_PLAYER_ID_CHARS, "playerId");
             validOptionalRoom(m.roomId());
             nonNegative(m.timestamp(), "timestamp");
@@ -31,12 +32,15 @@ public class ProtocolValidator {
             nonNegative(m.timestamp(), "timestamp");
         } else if (message instanceof ModeConfirmedMessage m) {
             requiredText(m.playerId(), "playerId", ProtocolLimits.MAX_PLAYER_ID_CHARS);
+            maxLen(m.resumeToken(), 256, "resumeToken");
         } else if (message instanceof RoomCreatedMessage m) {
             validRoom(m.roomId(), "roomId");
             maxLen(m.playerId(), ProtocolLimits.MAX_PLAYER_ID_CHARS, "playerId");
+            maxLen(m.resumeToken(), 256, "resumeToken");
         } else if (message instanceof JoinedRoomMessage m) {
             validRoom(m.roomId(), "roomId");
             requiredText(m.playerId(), "playerId", ProtocolLimits.MAX_PLAYER_ID_CHARS);
+            maxLen(m.resumeToken(), 256, "resumeToken");
         } else if (message instanceof PlayerJoinedMessage m) {
             requiredText(m.playerId(), "playerId", ProtocolLimits.MAX_PLAYER_ID_CHARS);
             maxLen(m.name(), ProtocolLimits.MAX_NAME_CHARS, "name");
@@ -57,6 +61,11 @@ public class ProtocolValidator {
         }
         maxLen(m.name(), ProtocolLimits.MAX_NAME_CHARS, "name");
         maxLen(m.clientId(), ProtocolLimits.MAX_CLIENT_ID_CHARS, "clientId");
+        if ((m.resumePlayerId() == null) != (m.resumeToken() == null)) {
+            throw error(ProtocolException.INVALID_FIELD, "resumePlayerId and resumeToken must be provided together");
+        }
+        maxLen(m.resumePlayerId(), ProtocolLimits.MAX_PLAYER_ID_CHARS, "resumePlayerId");
+        maxLen(m.resumeToken(), 256, "resumeToken");
         if (m.fillColor() != null || m.strokeColor() != null) {
             if (m.fillColor() == null || m.strokeColor() == null
                     || !m.fillColor().matches("#[0-9A-Fa-f]{6}") || !m.strokeColor().matches("#[0-9A-Fa-f]{6}")) {

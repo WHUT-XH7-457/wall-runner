@@ -10,7 +10,7 @@ import com.wallrunner.shared.physics.PhysicsEngine;
 import com.wallrunner.shared.snapshot.GameSnapshot;
 
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.function.Consumer;
@@ -39,7 +39,7 @@ public class GameSimulation {
     private final ArrayBlockingQueue<GameCommand> commandQueue;
     private final int commandCapacity;
     private final ArrayBlockingQueue<Consumer<GameState>> taskQueue;
-    private final Map<String, Long> lastInputSequence = new HashMap<>();
+    private final Map<String, Long> lastInputSequence = new LinkedHashMap<>();
 
     private volatile boolean started;
     private volatile boolean paused;
@@ -54,10 +54,17 @@ public class GameSimulation {
     public GameSimulation(GameState initialState, IPhysicsEngine physics, GameEventBus eventBus,
                           double fixedStepSeconds, int maxCatchUpTicks, int commandQueueCapacity,
                           boolean initWorld) {
-        if (fixedStepSeconds <= 0 || Double.isNaN(fixedStepSeconds)) {
-            throw new IllegalArgumentException("fixedStepSeconds must be positive");
+        this(initialState, physics, eventBus, fixedStepSeconds, maxCatchUpTicks, commandQueueCapacity, initWorld, true);
+    }
+
+    public GameSimulation(GameState initialState, IPhysicsEngine physics, GameEventBus eventBus,
+                          double fixedStepSeconds, int maxCatchUpTicks, int commandQueueCapacity,
+                          boolean initWorld, boolean copyInitialState) {
+        if (!copyInitialState) {
+            this.state = initialState != null ? initialState : new GameState();
+        } else {
+            this.state = GameStateCopier.deepCopy(initialState != null ? initialState : new GameState());
         }
-        this.state = GameStateCopier.deepCopy(initialState != null ? initialState : new GameState());
         this.physics = physics;
         this.eventBus = eventBus;
         this.fixedStepSeconds = fixedStepSeconds;
@@ -141,7 +148,11 @@ public class GameSimulation {
             applyCommand(state, command);
             if (command.sequence() > 0) lastInputSequence.put(command.playerId(), command.sequence());
         }
-        inputAcks = Collections.unmodifiableMap(new HashMap<>(lastInputSequence));
+        while (lastInputSequence.size() > 256) {
+            var it = lastInputSequence.entrySet().iterator();
+            if (it.hasNext()) { it.next(); it.remove(); }
+        }
+        inputAcks = Collections.unmodifiableMap(new LinkedHashMap<>(lastInputSequence));
 
         if (!paused) {
             accumulator = Math.min(accumulator + deltaTimeSeconds, fixedStepSeconds * maxCatchUpTicks);

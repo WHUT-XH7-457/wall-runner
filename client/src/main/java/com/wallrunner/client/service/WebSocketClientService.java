@@ -53,6 +53,10 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
     private long latency = 0;
     private volatile String currentRoomId;
     private volatile String myId;
+    private String resumePlayerId;
+    private String resumeToken;
+    private String resumeRoomId;
+    private boolean resumeDedicated;
     private double timeBonusInterval;
     private int timeBonusPoints;
     private String fillColor = "";
@@ -158,8 +162,10 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
     @Override public boolean isConnected() { return connected; }
 
     @Override public void joinDedicated(String name) {
+        boolean useResume = resumeDedicated && resumePlayerId != null && resumeToken != null;
         sendProtocol(new ModeSelectMessage("dedicated", null, null, name, clientId,
-                nonEmptyOrNull(fillColor), nonEmptyOrNull(strokeColor)));
+                nonEmptyOrNull(fillColor), nonEmptyOrNull(strokeColor),
+                useResume ? resumePlayerId : null, useResume ? resumeToken : null));
     }
 
     @Override public void createRoom(String name) { createRoom(name, null); }
@@ -170,8 +176,11 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
     }
 
     @Override public void joinRoom(String roomId, String name) {
+        boolean useResume = !resumeDedicated && roomId != null && roomId.equals(resumeRoomId)
+                && resumePlayerId != null && resumeToken != null;
         sendProtocol(new ModeSelectMessage("relay", "join", roomId, name, clientId,
-                nonEmptyOrNull(fillColor), nonEmptyOrNull(strokeColor)));
+                nonEmptyOrNull(fillColor), nonEmptyOrNull(strokeColor),
+                useResume ? resumePlayerId : null, useResume ? resumeToken : null));
     }
 
     private static String nonEmptyOrNull(String s) { return s != null && !s.isEmpty() ? s : null; }
@@ -192,6 +201,7 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
     @Override
     public void sendDisconnect() {
         sendProtocol(new DisconnectMessage(myId != null ? myId : clientId, currentRoomId, System.currentTimeMillis()));
+        clearResumeCredentials();
         disconnect();
     }
 
@@ -320,6 +330,22 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
         }
     }
 
+    private void rememberResume(String token, String roomId, boolean dedicated) {
+        if (token == null || myId == null) return;
+        synchronized (this) {
+            resumeToken = token;
+            resumePlayerId = myId;
+            resumeRoomId = roomId;
+            resumeDedicated = dedicated;
+        }
+    }
+
+    public synchronized void clearResumeCredentials() {
+        resumeToken = null;
+        resumePlayerId = null;
+        resumeRoomId = null;
+    }
+
     private class WsListener implements WebSocket.Listener {
         private final StringBuilder textBuffer = new StringBuilder();
 
@@ -367,12 +393,15 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
                 if (message instanceof ModeConfirmedMessage m) {
                     if (m.playerId() != null) myId = m.playerId();
                     if (m.roomId() != null) currentRoomId = m.roomId();
+                    rememberResume(m.resumeToken(), currentRoomId, true);
                 } else if (message instanceof RoomCreatedMessage m) {
                     if (m.roomId() != null) currentRoomId = m.roomId();
                     myId = m.playerId() != null ? m.playerId() : clientId;
+                    rememberResume(m.resumeToken(), currentRoomId, false);
                 } else if (message instanceof JoinedRoomMessage m) {
                     if (m.roomId() != null) currentRoomId = m.roomId();
                     if (m.playerId() != null) myId = m.playerId();
+                    rememberResume(m.resumeToken(), currentRoomId, false);
                 }
 
                 if (message.type() == com.wallrunner.protocol.MessageType.PING) {

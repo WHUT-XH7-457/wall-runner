@@ -20,4 +20,7 @@ public interface ISessionManager {
     default String getPlayerId(String sessionId) { return sessionId; }
     default void unbindRoom(String sessionId) {}
     default void unbindIdentity(String sessionId) { unbindRoom(sessionId); }
+    default String issueResumeToken(String roomId, String playerId) { return null; }
+    default String verifyResumeToken(String roomId, String playerId, String token) { return null; }
+    default void revokeResumeToken(String roomId, String playerId) {}
 }

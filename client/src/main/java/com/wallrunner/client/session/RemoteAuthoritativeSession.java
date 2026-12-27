@@ -68,6 +68,7 @@ abstract class RemoteAuthoritativeSession extends AbstractClientGameSession {
 
     @Override
     public void resetAuthoritativeHistory() {
+        snapshots.clear(); // 在请求当下清掉旧快照；之后到达的新快照保留
         resetRequested = true;
     }
 
@@ -75,7 +76,6 @@ abstract class RemoteAuthoritativeSession extends AbstractClientGameSession {
     protected void drainNetworkOnTick() {
         if (resetRequested) {
             resetRequested = false;
-            snapshots.clear();
             interpolator.clear();
             inputHistory.clear();
             lastAppliedAuthoritativeTick = Long.MIN_VALUE;

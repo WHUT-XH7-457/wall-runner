@@ -17,14 +17,12 @@ class DedicatedServiceQueueTest {
         Player player = new Player("p-queue", "Queue");
         service.join("DEDICATED-MAIN", player, session);
         service.tick();
-        player.setJumping(false);
-        player.setVy(0);
-
         service.handleInput("DEDICATED-MAIN", "p-queue", "jump");
-        assertFalse(player.isJumping(), "网络线程调用 handleInput 只入队，不能直接修改实体");
+        assertFalse(service.getGameState().getPlayers().get("p-queue").isJumping(),
+                "网络线程调用 handleInput 只入队，不能直接修改实体");
 
         service.tick();
-        assertTrue(player.isJumping(), "下一次模拟 tick 应消费输入");
+        assertTrue(service.getGameState().getPlayers().get("p-queue").isJumping(), "下一次模拟 tick 应消费输入");
     }
 
     @Test

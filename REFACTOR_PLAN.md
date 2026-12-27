@@ -131,13 +131,13 @@ public interface GameSession extends AutoCloseable {
 
 涉及：`shared/physics/GamePhysics.java`、`PhysicsEngine.java`、`IPhysicsEngine.java`、`shared/physics/subsystem/`、`shared/entity/GameState.java`、`shared/event/GameEventBus.java`、`client/engine/Predictor.java`、`client/service/StateManager.java`、`server/service/DedicatedService.java`。
 
-- [ ] 每会话独立创建物理引擎、事件总线及随机源；移除对静态 GamePhysics 的依赖后再删除兼容门面。
-- [ ] 保留现有物理子系统与执行顺序；注入随机种子，建立确定性回放测试（相同环境、种子、输入与 tick 序列）。
-- [ ] 固定模拟时间步，渲染独立调度；限制单帧补偿 tick 数，防止积压失控；频率以基线为准。
-- [ ] 快照包含完整必要状态及 tick 编号，跨线程安全发布；测试快照不会被后续模拟修改。
-- [ ] 输入增加序列号，权威快照确认已处理输入；客户端恢复权威状态并重放未确认输入。
-- [ ] 远程玩家按快照时间插值；处理迟到、重复、断线、重连和历史缓存上限。
-- [ ] 明确 Relay Host 与 Dedicated 的权威规则；Guest 预测不得改变权威世界。
+- [x] 每会话独立创建物理引擎、事件总线及随机源；生产路径全部移除静态 GamePhysics 依赖；GamePhysics 门面标 `@Deprecated` 兼容保留（按约束删除旧接口需确认）。
+- [x] 保留现有物理子系统与执行顺序；注入随机种子，建立确定性回放测试（相同环境、种子、输入与 tick 序列）。
+- [x] 固定模拟时间步，渲染独立调度；限制单帧补偿 tick 数，防止积压失控；频率以基线为准。
+- [x] 快照包含完整必要状态及 tick 编号，跨线程安全发布；测试快照不会被后续模拟修改。
+- [x] 输入增加序列号，权威快照确认已处理输入；客户端恢复权威状态并重放未确认输入。
+- [x] 远程玩家按快照时间插值；处理迟到、重复、断线、重连和历史缓存上限。
+- [x] 明确 Relay Host 与 Dedicated 的权威规则；Guest 预测不得改变权威世界。
 
 **验收：** 两个会话无状态/事件串扰；固定种子回放一致；预测校正、乱序快照、输入确认及长时间运行测试通过；物理行为与基线一致，差异需说明。
 

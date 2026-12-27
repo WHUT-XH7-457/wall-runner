@@ -58,11 +58,16 @@ public class GameWebSocketHandler extends TextWebSocketHandler {
         String roomId = sessionManager.getRoomId(sid);
         String playerId = boundPlayerId(sid);
         if (roomId != null && playerId != null) {
-            roomManager.leaveRoom(roomId, playerId);
-            if (roomManager.isRoomExists(roomId)) {
+            if (dedicatedService.hasRoom(roomId)) {
+                dedicatedService.leavePlayer(roomId, playerId);
                 broadcastToRoom(roomId, new PlayerLeftMessage(playerId), sid);
+            } else {
+                roomManager.leaveRoom(roomId, playerId);
+                if (roomManager.isRoomExists(roomId)) {
+                    broadcastToRoom(roomId, new PlayerLeftMessage(playerId), sid);
+                }
+                cleanupClosedRoom(roomId);
             }
-            cleanupClosedRoom(roomId);
         }
         sessionManager.unregister(sid);
         LOG.info("[WS] Disconnected: {}", sid);
@@ -101,48 +106,63 @@ public class GameWebSocketHandler extends TextWebSocketHandler {
             throw new ProtocolException(ProtocolException.INVALID_FIELD, "Connection already joined a room");
         }
         String name = msg.name() != null && !msg.name().isBlank() ? msg.name() : "玩家";
-        Player player = new Player(sid, name);
         boolean customColors = msg.fillColor() != null && !msg.fillColor().isEmpty();
-        if (customColors) {
-            player.setFillColor(msg.fillColor());
-            player.setStrokeColor(msg.strokeColor());
-        }
 
         if ("dedicated".equals(msg.mode())) {
             String dedRoomId = dedicatedService.getOrCreateRoom();
-            if (!customColors) assignUniqueColor(player, dedRoomId);
-            boolean isLateJoin = dedicatedService.isRoomActive(dedRoomId);
-            dedicatedService.join(dedRoomId, player, session);
-            bindIdentity(session, dedRoomId, sid);
-            reply(session, new ModeConfirmedMessage("dedicated", dedRoomId, sid,
-                    player.getFillColor(), player.getStrokeColor()));
-            if (isLateJoin) {
-                broadcastToRoom(dedRoomId,
-                        new PlayerJoinedMessage(sid, name, player.getFillColor(), player.getStrokeColor()), sid);
+            String playerId = resolvePlayerIdForRoom(sid, msg, dedRoomId);
+            Player player = new Player(playerId, name);
+            if (customColors) {
+                player.setFillColor(msg.fillColor());
+                player.setStrokeColor(msg.strokeColor());
+            } else if (playerId.equals(sid)) {
+                assignUniqueColor(player, dedRoomId);
             }
+            dedicatedService.join(dedRoomId, player, session);
+            bindIdentity(session, dedRoomId, playerId);
+            String token = sessionManager.issueResumeToken(dedRoomId, playerId);
+            reply(session, new ModeConfirmedMessage("dedicated", dedRoomId, playerId,
+                    player.getFillColor(), player.getStrokeColor(), token));
+            broadcastToRoom(dedRoomId,
+                    new PlayerJoinedMessage(playerId, name, player.getFillColor(), player.getStrokeColor()), sid);
             return;
         }
 
         if ("create".equals(msg.role())) {
-            if (!customColors) assignUniqueColor(player, msg.roomId());
+            Player player = new Player(sid, name);
+            if (customColors) {
+                player.setFillColor(msg.fillColor());
+                player.setStrokeColor(msg.strokeColor());
+            } else {
+                assignUniqueColor(player, msg.roomId());
+            }
             String rid = relayService.createRoom(sid, msg.roomId());
             if (rid == null) throw new ProtocolException(ProtocolException.INVALID_FIELD, "房间码已被使用");
             relayService.joinRoom(rid, player, session);
             bindIdentity(session, rid, sid);
-            reply(session, new RoomCreatedMessage(rid, sid, player.getFillColor(), player.getStrokeColor()));
+            String token = sessionManager.issueResumeToken(rid, sid);
+            reply(session, new RoomCreatedMessage(rid, sid, player.getFillColor(), player.getStrokeColor(), token));
         } else {
             String roomId = msg.roomId();
             if (!roomManager.isRoomExists(roomId)) {
                 throw new ProtocolException(ProtocolException.INVALID_FIELD, "房间不存在");
             }
-            if (!customColors) assignUniqueColor(player, roomId);
+            String playerId = resolvePlayerIdForRoom(sid, msg, roomId);
+            Player player = new Player(playerId, name);
+            if (customColors) {
+                player.setFillColor(msg.fillColor());
+                player.setStrokeColor(msg.strokeColor());
+            } else if (playerId.equals(sid)) {
+                assignUniqueColor(player, roomId);
+            }
             if (!relayService.joinRoom(roomId, player, session)) {
                 throw new ProtocolException(ProtocolException.INVALID_FIELD, "加入房间失败");
             }
-            bindIdentity(session, roomId, sid);
-            reply(session, new JoinedRoomMessage(roomId, sid, player.getFillColor(), player.getStrokeColor()));
+            bindIdentity(session, roomId, playerId);
+            String token = sessionManager.issueResumeToken(roomId, playerId);
+            reply(session, new JoinedRoomMessage(roomId, playerId, player.getFillColor(), player.getStrokeColor(), token));
             broadcastToRoom(roomId,
-                    new PlayerJoinedMessage(sid, name, player.getFillColor(), player.getStrokeColor()), sid);
+                    new PlayerJoinedMessage(playerId, name, player.getFillColor(), player.getStrokeColor()), sid);
         }
     }
 
@@ -152,15 +172,21 @@ public class GameWebSocketHandler extends TextWebSocketHandler {
         if (msg.playerId() != null && !msg.playerId().equals(ctx.playerId())) {
             throw new ProtocolException(ProtocolException.INVALID_FIELD, "Player identity mismatch");
         }
+        if (dedicatedService.hasRoom(ctx.roomId())) {
+            if (!dedicatedService.isRoomMember(ctx.roomId(), ctx.playerId())) {
+                throw new ProtocolException(ProtocolException.INVALID_FIELD, "Not a member of the bound room");
+            }
+            if (dedicatedService.isPlayerDisconnected(ctx.roomId(), ctx.playerId())) {
+                throw new ProtocolException(ProtocolException.INVALID_FIELD, "Player is disconnected");
+            }
+            dedicatedService.handleInput(ctx.roomId(), ctx.playerId(), msg.action(),
+                    msg.sequence() != null ? msg.sequence() : 0L);
+            return;
+        }
         GameState state = roomManager.getRoom(ctx.roomId());
         Player player = state != null ? state.getPlayers().get(ctx.playerId()) : null;
         if (player == null) throw new ProtocolException(ProtocolException.INVALID_FIELD, "Not a member of the bound room");
         if (player.isDisconnected()) throw new ProtocolException(ProtocolException.INVALID_FIELD, "Player is disconnected");
-
-        if (ctx.roomId().startsWith("DEDICATED")) {
-            dedicatedService.handleInput(ctx.roomId(), ctx.playerId(), msg.action());
-            return;
-        }
         String hostId = roomManager.getHost(ctx.roomId());
         if (ctx.sid().equals(hostId)) return; // 房主本地权威输入由房主本地会话处理
         InputMessage canonical = new InputMessage(msg.action(), ctx.playerId(), msg.sequence(), msg.timestamp(), ctx.roomId());
@@ -221,9 +247,23 @@ public class GameWebSocketHandler extends TextWebSocketHandler {
         if (msg.playerId() != null && !msg.playerId().equals(ctx.playerId())) {
             throw new ProtocolException(ProtocolException.INVALID_FIELD, "Player identity mismatch");
         }
-        roomManager.leaveRoom(ctx.roomId(), ctx.playerId());
+        if (dedicatedService.hasRoom(ctx.roomId())) {
+            dedicatedService.leavePlayer(ctx.roomId(), ctx.playerId());
+        } else {
+            roomManager.leaveRoom(ctx.roomId(), ctx.playerId());
+        }
+        sessionManager.revokeResumeToken(ctx.roomId(), ctx.playerId());
         sessionManager.unbindIdentity(session.getId());
         cleanupClosedRoom(ctx.roomId());
+    }
+
+    private String resolvePlayerIdForRoom(String sid, ModeSelectMessage msg, String targetRoomId) {
+        if (msg.resumePlayerId() == null) return sid;
+        String resolved = sessionManager.verifyResumeToken(targetRoomId, msg.resumePlayerId(), msg.resumeToken());
+        if (resolved == null) {
+            throw new ProtocolException(ProtocolException.INVALID_FIELD, "Invalid or expired resume credentials");
+        }
+        return resolved;
     }
 
     private void bindIdentity(WebSocketSession session, String roomId, String playerId) {

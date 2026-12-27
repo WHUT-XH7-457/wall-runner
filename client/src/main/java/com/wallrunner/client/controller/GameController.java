@@ -310,6 +310,7 @@ public class GameController implements AutoCloseable {
             ws.setMyId(pid);
             session.confirmPlayerId(pid);
         }
+        session.resetAuthoritativeHistory();
         applyReplyColors(msg);
         setConnStatus("● 已连接", true);
     }
@@ -330,6 +331,7 @@ public class GameController implements AutoCloseable {
         String pid = msg.get("playerId") instanceof String p ? p : ws.getClientId();
         ws.setMyId(pid);
         if (rid != null) ws.setCurrentRoomId(rid);
+        session.resetAuthoritativeHistory();
         session.confirmPlayerId(pid);
         applyReplyColors(msg);
         Platform.runLater(() -> {

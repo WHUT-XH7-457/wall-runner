@@ -1,6 +1,7 @@
 package com.wallrunner.client.service;
 
 import com.wallrunner.server.service.RoomManager;
+import com.wallrunner.server.service.DedicatedService;
 import com.wallrunner.server.service.SessionManager;
 import com.wallrunner.shared.entity.GameState;
 import com.wallrunner.shared.snapshot.GameSnapshot;
@@ -109,12 +110,15 @@ class ClientServerProtocolIntegrationTest {
 
         aliceStates.clear();
         bobStates.clear();
+        String aliceIdForAck = alice.getMyId();
         alice.sendInput("jump", 7L);
         String aliceId = alice.getMyId();
         await(() -> aliceStates.stream().anyMatch(e -> {
             var p = e.state().getPlayers().get(aliceId);
             return p != null && p.isJumping();
         }), Duration.ofSeconds(3), "server-authoritative jump state broadcast");
+        await(() -> aliceStates.stream().anyMatch(e -> e.inputAcks().get(aliceIdForAck) != null
+                && e.inputAcks().get(aliceIdForAck).longValue() == 7L), Duration.ofSeconds(3), "server inputAcks reaches client");
         assertTrue(bobStates.stream().noneMatch(e -> {
             var b = e.state().getPlayers().get(bob.getMyId());
             return b != null && b.isJumping();
@@ -191,5 +195,59 @@ class ClientServerProtocolIntegrationTest {
         SessionManager sm = server.getBean(SessionManager.class);
         assertNull(sm.getRoomId(guest.getMyId()), "访客房间绑定已清理但底层 WS 会话仍保持在线");
         guest.disconnect();
+    }
+
+    @Test
+    void abruptDisconnectResumesSamePlayerRotatesTokenAndRejectsReplay() throws Exception {
+        WebSocketClientService a = client();
+        WebSocketClientService thief = client();
+        Queue<Map<String, Object>> aMsgs = new ConcurrentLinkedQueue<>();
+        Queue<Map<String, Object>> thiefMsgs = new ConcurrentLinkedQueue<>();
+        a.setOnMessage(aMsgs::add);
+        thief.setOnMessage(thiefMsgs::add);
+
+        a.joinDedicated("ReconnectName");
+        await(() -> a.getMyId() != null && aMsgs.stream().anyMatch(m -> "mode_confirmed".equals(m.get("type"))),
+                Duration.ofSeconds(3), "initial dedicated confirmation");
+        Map<String, Object> firstConfirm = aMsgs.stream().filter(m -> "mode_confirmed".equals(m.get("type")))
+                .reduce((x, y) -> y).orElseThrow();
+        String oldPlayerId = a.getMyId();
+        String oldToken = (String) firstConfirm.get("resumeToken");
+        assertNotNull(oldToken);
+
+        DedicatedService ds = server.getBean(DedicatedService.class);
+        SessionManager sm = server.getBean(SessionManager.class);
+        int playersBefore = ds.getSnapshot("DEDICATED-MAIN").players().size();
+
+        // 异常/直接 socket 断开（非 sendDisconnect 主动退出）保留重连凭证
+        a.disconnect();
+        await(() -> sm.getSession(oldPlayerId) == null, Duration.ofSeconds(3), "old server session unregistered");
+        await(() -> ds.getSnapshot("DEDICATED-MAIN").players().get(oldPlayerId) != null
+                && ds.getSnapshot("DEDICATED-MAIN").players().get(oldPlayerId).disconnected(),
+                Duration.ofSeconds(3), "player marked disconnected by simulation tick");
+
+        assertTrue(a.connect(a.getServerUrl()), "transport reconnect");
+        aMsgs.clear();
+        a.joinDedicated("ReconnectNameResumed");
+        await(() -> a.getMyId() != null && aMsgs.stream().anyMatch(m -> "mode_confirmed".equals(m.get("type"))),
+                Duration.ofSeconds(3), "resume confirmation");
+        assertEquals(oldPlayerId, a.getMyId(), "重连恢复同一玩家身份");
+        String newToken = (String) aMsgs.stream().filter(m -> "mode_confirmed".equals(m.get("type")))
+                .reduce((x, y) -> y).orElseThrow().get("resumeToken");
+        assertNotNull(newToken);
+        assertNotEquals(oldToken, newToken, "重连后轮换 token");
+        assertEquals(playersBefore, ds.getSnapshot("DEDICATED-MAIN").players().size(),
+                "重连复用原玩家实体，不新增重复玩家");
+
+        // 伪造 token 与已轮换旧 token 均拒绝
+        thief.send(Map.of("type", "mode_select", "mode", "dedicated", "name", "Thief",
+                "resumePlayerId", oldPlayerId, "resumeToken", "forged-token-value"));
+        await(() -> thiefMsgs.stream().anyMatch(m -> "error".equals(m.get("type"))), Duration.ofSeconds(3), "forged token rejected");
+        int errorsAfterForged = (int) thiefMsgs.stream().filter(m -> "error".equals(m.get("type"))).count();
+        thief.send(Map.of("type", "mode_select", "mode", "dedicated", "name", "Thief2",
+                "resumePlayerId", oldPlayerId, "resumeToken", oldToken));
+        await(() -> thiefMsgs.stream().filter(m -> "error".equals(m.get("type"))).count() > errorsAfterForged,
+                Duration.ofSeconds(3), "rotated old token rejected");
+        assertNull(thief.getMyId());
     }
 }

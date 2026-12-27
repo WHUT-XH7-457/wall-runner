@@ -1,309 +1,233 @@
 package com.wallrunner.server.service;
 
-import java.io.IOException;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.wallrunner.shared.entity.GameState;
-import com.wallrunner.shared.entity.Player;
-import com.wallrunner.shared.event.GameEventBus;
-import com.wallrunner.shared.physics.IPhysicsEngine;
-import com.wallrunner.shared.physics.PhysicsEngine;
 import com.wallrunner.protocol.ProtocolCodec;
 import com.wallrunner.protocol.message.PingMessage;
 import com.wallrunner.protocol.message.StateMessage;
+import com.wallrunner.server.ws.WebSocketSender;
+import com.wallrunner.shared.entity.GameState;
+import com.wallrunner.shared.entity.Player;
+import com.wallrunner.shared.snapshot.GameSnapshot;
 
 /**
- * 公共服务器模式（Dedicated）调度与广播。
- *
- * 网络线程调用 handleInput 只写入每房间有界队列（容量 256，溢出丢弃最旧未处理输入），
- * 不直接修改玩家实体；tick() 在房间锁内先消费命令队列，再推进该房间独立的 PhysicsEngine。
+ * 公共服务器模式（Dedicated）门面与调度入口。
+ * 状态与房间逻辑封装在 DedicatedRoom，定时推进由 SimulationRunner 门卫执行。
  */
 @Service
-public class DedicatedService implements IDedicatedService {
+public class DedicatedService implements IDedicatedService, DisposableBean {
 
     private static final Logger LOG = LoggerFactory.getLogger(DedicatedService.class);
-    private static final Set<String> VALID_INPUT_ACTIONS = Set.of("jump", "start", "respawn", "pause", "resume");
-    public static final int DEFAULT_INPUT_QUEUE_CAPACITY = 256;
+    private static final int DEFAULT_QUEUE_CAPACITY = 256;
 
     private final RoomManager roomManager;
     private final SessionManager sessionManager;
-    private final ObjectMapper objectMapper = new ObjectMapper()
-            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     private final ProtocolCodec protocolCodec = new ProtocolCodec();
-
-    private final Map<String, Boolean> activeDedicated = new ConcurrentHashMap<>();
-    private final Map<String, IPhysicsEngine> roomEngines = new ConcurrentHashMap<>();
-    private final Map<String, ArrayBlockingQueue<PendingInput>> inputQueues = new ConcurrentHashMap<>();
-    private final Map<String, AtomicLong> droppedInputs = new ConcurrentHashMap<>();
-    private final Map<String, Object> roomLocks = new ConcurrentHashMap<>();
+    private final com.fasterxml.jackson.databind.ObjectMapper domainMapper = new com.fasterxml.jackson.databind.ObjectMapper();
+    private final Map<String, DedicatedRoom> rooms = new ConcurrentHashMap<>();
+    private final SimulationRunner runner = new SimulationRunner();
 
     private final String mainRoomId;
     private final int broadcastEveryTicks;
     private final long pingWarningMs;
     private final long pingOfflineMs;
+    private final long tickMs;
     private final int inputQueueCapacity;
+    private volatile boolean closed;
 
-    private record PendingInput(String playerId, String action) {}
-
-    @org.springframework.beans.factory.annotation.Autowired
+    @Autowired
     public DedicatedService(RoomManager roomManager, SessionManager sessionManager,
                             @Value("${dedicated.room-id:DEDICATED-MAIN}") String mainRoomId,
                             @Value("${dedicated.broadcast-every-ticks:2}") int broadcastEveryTicks,
                             @Value("${dedicated.ping-warning-ms:8000}") long pingWarningMs,
-                            @Value("${dedicated.ping-offline-ms:15000}") long pingOfflineMs) {
+                            @Value("${dedicated.ping-offline-ms:15000}") long pingOfflineMs,
+                            @Value("${dedicated.tick-ms:8}") long tickMs) {
         this(roomManager, sessionManager, mainRoomId, broadcastEveryTicks, pingWarningMs, pingOfflineMs,
-                DEFAULT_INPUT_QUEUE_CAPACITY);
+                tickMs, DEFAULT_QUEUE_CAPACITY);
     }
 
     public DedicatedService(RoomManager roomManager, SessionManager sessionManager,
                             String mainRoomId, int broadcastEveryTicks,
-                            long pingWarningMs, long pingOfflineMs, int inputQueueCapacity) {
+                            long pingWarningMs, long pingOfflineMs) {
+        this(roomManager, sessionManager, mainRoomId, broadcastEveryTicks, pingWarningMs, pingOfflineMs,
+                8L, DEFAULT_QUEUE_CAPACITY);
+    }
+
+    public DedicatedService(RoomManager roomManager, SessionManager sessionManager,
+                            String mainRoomId, int broadcastEveryTicks,
+                            long pingWarningMs, long pingOfflineMs, long tickMs, int inputQueueCapacity) {
         this.roomManager = roomManager;
         this.sessionManager = sessionManager;
         this.mainRoomId = mainRoomId;
         this.broadcastEveryTicks = Math.max(1, broadcastEveryTicks);
         this.pingWarningMs = pingWarningMs;
         this.pingOfflineMs = pingOfflineMs;
-        this.inputQueueCapacity = Math.max(16, inputQueueCapacity);
+        this.tickMs = tickMs > 0 ? tickMs : 8L;
+        this.inputQueueCapacity = inputQueueCapacity;
     }
 
     @Override
     public synchronized String getOrCreateRoom() {
-        if (!roomManager.isRoomExists(mainRoomId)) {
-            roomManager.createRoom(mainRoomId, "SERVER");
-            GameState state = roomManager.getRoom(mainRoomId);
-            if (state != null) state.setPhase("menu");
-            activeDedicated.put(mainRoomId, false);
-        }
-        roomEngines.computeIfAbsent(mainRoomId, k -> createRoomEngine());
-        inputQueues.computeIfAbsent(mainRoomId, k -> new ArrayBlockingQueue<>(inputQueueCapacity));
-        roomLocks.putIfAbsent(mainRoomId, new Object());
+        if (closed) throw new IllegalStateException("DedicatedService is closed");
+        ensureRoom(mainRoomId);
         return mainRoomId;
     }
 
-    private IPhysicsEngine createRoomEngine() {
-        return PhysicsEngine.createDefault(new GameEventBus());
+    private synchronized DedicatedRoom ensureRoom(String roomId) {
+        DedicatedRoom existing = rooms.get(roomId);
+        if (existing != null) return existing;
+        if (!roomManager.isRoomExists(roomId)) roomManager.createRoom(roomId, "SERVER");
+        GameState shared = roomManager.getRoom(roomId);
+        DedicatedRoom room = new DedicatedRoom(roomId, shared, System.nanoTime(), tickMs,
+                broadcastEveryTicks, pingWarningMs, pingOfflineMs, inputQueueCapacity,
+                this::broadcastState, this::sendPingToPlayer);
+        rooms.put(roomId, room);
+        return room;
+    }
+
+    public DedicatedRoom getDedicatedRoom(String roomId) {
+        return roomId != null ? rooms.get(roomId) : null;
+    }
+
+    @Override
+    public boolean hasRoom(String roomId) {
+        return roomId != null && rooms.containsKey(roomId);
     }
 
     @Override
     public boolean isRoomActive(String roomId) {
-        return Boolean.TRUE.equals(activeDedicated.get(roomId));
+        DedicatedRoom room = rooms.get(roomId);
+        return room != null && room.isActive();
     }
 
     @Override
     public void join(String roomId, Player player, WebSocketSession session) {
-        if (player == null || player.getId() == null) return;
-        getOrCreateRoom();
-        synchronized (lockFor(roomId)) {
-            GameState state = roomManager.getRoom(roomId);
-            boolean isLateJoin = isRoomActive(roomId) && state != null && "playing".equals(state.getPhase());
-            roomManager.joinRoom(roomId, player);
-            if (session != null) sessionManager.bindRoom(session.getId(), roomId);
-            if (isLateJoin && state != null) {
-                engineFor(roomId).initJoiningPlayer(state, player);
-            }
-            if (state != null && state.getPlayers().size() >= 1 && !isRoomActive(roomId)) {
-                startGameInternal(roomId, state);
-            }
-        }
+        if (player == null || session == null || closed) return;
+        DedicatedRoom room = ensureRoom(roomId);
+        room.join(player);
+        sessionManager.bindRoom(session.getId(), roomId);
     }
 
     @Override
     public void startGame(String roomId) {
-        GameState state = roomManager.getRoom(roomId);
-        if (state == null) return;
-        synchronized (lockFor(roomId)) {
-            startGameInternal(roomId, state);
-        }
-    }
-
-    private void startGameInternal(String roomId, GameState state) {
-        engineFor(roomId).startGame(state);
-        activeDedicated.put(roomId, true);
+        DedicatedRoom room = rooms.get(roomId);
+        if (room != null) room.startGame();
     }
 
     @Override
     public void handleInput(String roomId, String playerId, String action) {
-        if (roomId == null || playerId == null || action == null || !VALID_INPUT_ACTIONS.contains(action)) return;
-        ArrayBlockingQueue<PendingInput> queue = inputQueues.computeIfAbsent(roomId,
-                k -> new ArrayBlockingQueue<>(inputQueueCapacity));
-        GameState state = roomManager.getRoom(roomId);
-        if (state == null || state.getPlayers().get(playerId) == null) return;
-        if (!queue.offer(new PendingInput(playerId, action))) {
-            queue.poll();
-            if (!queue.offer(new PendingInput(playerId, action))) return;
-            droppedInputs.computeIfAbsent(roomId, k -> new AtomicLong()).incrementAndGet();
-        }
+        handleInput(roomId, playerId, action, 0L);
     }
 
-    public long getDroppedInputCount(String roomId) {
-        AtomicLong counter = droppedInputs.get(roomId);
-        return counter != null ? counter.get() : 0L;
+    @Override
+    public void handleInput(String roomId, String playerId, String action, long sequence) {
+        DedicatedRoom room = rooms.get(roomId);
+        if (room != null) room.submitInput(playerId, action, sequence);
     }
 
-    public int getQueuedInputCount(String roomId) {
-        ArrayBlockingQueue<PendingInput> queue = inputQueues.get(roomId);
-        return queue != null ? queue.size() : 0;
+    public void leavePlayer(String roomId, String playerId) {
+        DedicatedRoom room = rooms.get(roomId);
+        if (room != null) room.leave(playerId);
+    }
+
+    @Override
+    public boolean isRoomMember(String roomId, String playerId) {
+        DedicatedRoom room = rooms.get(roomId);
+        return room != null && room.isMember(playerId);
+    }
+
+    public boolean isPlayerDisconnected(String roomId, String playerId) {
+        DedicatedRoom room = rooms.get(roomId);
+        return room != null && room.isPlayerDisconnected(playerId);
     }
 
     @Scheduled(fixedRateString = "${dedicated.tick-ms:8}")
     @Override
     public void tick() {
-        for (String roomId : inputQueues.keySet().toArray(String[]::new)) {
-            GameState state = roomManager.getRoom(roomId);
-            if (state == null) continue;
-            synchronized (lockFor(roomId)) {
-                state = roomManager.getRoom(roomId);
-                if (state == null) continue;
-                drainInputs(roomId, state);
-
-                if (!Boolean.TRUE.equals(activeDedicated.get(roomId))) continue;
-                IPhysicsEngine engine = engineFor(roomId);
-                engine.update(state);
-
-                updateDisconnectTimeouts(roomId, state);
-                int counter = broadcastCounters.getOrDefault(roomId, 0) + 1;
-                if (counter >= broadcastEveryTicks) {
-                    broadcastCounters.put(roomId, 0);
-                    broadcastState(roomId, state);
-                } else {
-                    broadcastCounters.put(roomId, counter);
-                }
-                if ("gameover".equals(state.getPhase())) {
-                    activeDedicated.put(roomId, false);
-                }
-            }
-        }
+        tickOnce(System.currentTimeMillis());
     }
 
-    private void drainInputs(String roomId, GameState state) {
-        ArrayBlockingQueue<PendingInput> queue = inputQueues.get(roomId);
-        if (queue == null) return;
-        IPhysicsEngine engine = engineFor(roomId);
-        PendingInput pending;
-        int budget = inputQueueCapacity;
-        while (budget-- > 0 && (pending = queue.poll()) != null) {
-            Player p = state.getPlayers().get(pending.playerId());
-            if (p == null || p.isDisconnected()) continue;
-            String action = pending.action();
-            switch (action) {
-                case "start" -> {
-                    if ("menu".equals(state.getPhase()) || "gameover".equals(state.getPhase())) {
-                        startGameInternal(roomId, state);
-                    }
-                }
-                case "respawn" -> {
-                    if (!p.isActive()) engine.respawnPlayer(state, p);
-                }
-                case "pause" -> {
-                    if (p.isActive()) p.setPaused(true);
-                }
-                case "resume" -> {
-                    if (p.isActive()) p.setPaused(false);
-                }
-                default -> engine.handleInput(p, action);
+    public void tickOnce(long nowMillis) {
+        if (closed) return;
+        runner.runOnce(() -> {
+            for (DedicatedRoom room : rooms.values().toArray(DedicatedRoom[]::new)) {
+                room.tick(nowMillis);
             }
-        }
-    }
-
-    private void updateDisconnectTimeouts(String roomId, GameState state) {
-        long now = System.currentTimeMillis();
-        for (Player p : state.getPlayers().values()) {
-            if (p.isDisconnected()) continue;
-            if (p.getLastPingTime() <= 0) {
-                p.setLastPingTime(now);
-                continue;
-            }
-            long elapsed = now - p.getLastPingTime();
-            if (elapsed > pingWarningMs && p.isPingAcknowledged()) {
-                p.setPingAcknowledged(false);
-                sendPing(roomId, p.getId());
-            } else if (elapsed > pingOfflineMs && !p.isPingAcknowledged()) {
-                p.setDisconnected(true);
-                p.setOfflineTime(now);
-                p.setPaused(true);
-                LOG.info("[Dedicated] Player {} marked offline", p.getName());
-            }
-        }
+        });
     }
 
     public void updateHeartbeat(String roomId, String playerId, boolean pong) {
-        GameState state = roomManager.getRoom(roomId);
-        if (state == null) return;
-        synchronized (lockFor(roomId)) {
-            Player p = state.getPlayers().get(playerId);
-            if (p == null) return;
-            p.setLastPingTime(System.currentTimeMillis());
-            if (pong) {
-                p.setPingAcknowledged(true);
-            } else {
-                p.setDisconnected(false);
-            }
-        }
+        DedicatedRoom room = rooms.get(roomId);
+        if (room != null) room.updateHeartbeat(playerId, pong);
     }
 
-    private final Map<String, Integer> broadcastCounters = new ConcurrentHashMap<>();
-    private final Map<String, Long> stateBroadcastSequence = new ConcurrentHashMap<>();
-
-    private void sendPing(String roomId, String playerId) {
-        String json = protocolCodec.encode(new PingMessage(null, playerId, roomId, System.currentTimeMillis()));
-        for (WebSocketSession s : sessionManager.getAllSessions().values()) {
-            if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()) {
-                com.wallrunner.server.ws.WebSocketSender.send(s, json);
-            }
-        }
+    public long getDroppedInputCount(String roomId) {
+        DedicatedRoom room = rooms.get(roomId);
+        return room != null ? room.getSimulation().getDroppedInputCount() : 0L;
     }
+
+    public int getQueuedInputCount(String roomId) {
+        DedicatedRoom room = rooms.get(roomId);
+        return room != null ? room.getSimulation().getPendingCommandCount() : 0;
+    }
+
+    public SimulationRunner getRunner() { return runner; }
 
     @Override
     public GameState getGameState() {
-        return roomManager.getRoom(mainRoomId);
+        return getSnapshot(mainRoomId).toGameState();
     }
 
-    private IPhysicsEngine engineFor(String roomId) {
-        return roomEngines.computeIfAbsent(roomId, k -> createRoomEngine());
+    public GameSnapshot getSnapshot(String roomId) {
+        DedicatedRoom room = rooms.get(roomId);
+        return room != null ? room.getSnapshot() : new GameSnapshot(0L, Map.of(), java.util.List.of(),
+                "menu", 0, 0, 0, 0, 5.0, 10, 0, java.util.List.of(), java.util.List.of(), 1, 0, 0);
     }
 
-    private Object lockFor(String roomId) {
-        return roomLocks.computeIfAbsent(roomId, k -> new Object());
-    }
-
-    private void broadcastState(String roomId, GameState state) {
+    private void broadcastState(String roomId, GameSnapshot snapshot, Map<String, Long> inputAcks) {
         try {
-            String payloadJson = objectMapper.writeValueAsString(state);
-            long tick = stateBroadcastSequence.compute(roomId, (k, v) -> v == null ? 1L : v + 1L);
-            String json = protocolCodec.encode(new StateMessage(payloadJson, tick, null, roomId, System.currentTimeMillis()));
+            String payloadJson = domainMapper.writeValueAsString(snapshot.toGameState());
+            StateMessage msg = new StateMessage(payloadJson, snapshot.tick(), inputAcks, roomId, System.currentTimeMillis());
+            String json = protocolCodec.encode(msg);
             for (WebSocketSession s : sessionManager.getAllSessions().values()) {
                 if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()) {
-                    com.wallrunner.server.ws.WebSocketSender.send(s, json);
+                    WebSocketSender.send(s, json);
                 }
             }
         } catch (Exception e) {
-            LOG.warn("[Dedicated] Broadcast failed for room {}", roomId, e);
+            LOG.warn("[Dedicated] Broadcast failed for room {}: {}", roomId, e.getMessage());
         }
     }
 
 
-    private void sendSafely(WebSocketSession session, TextMessage message) {
-        try {
-            synchronized (session) {
-                if (session.isOpen()) session.sendMessage(message);
-            }
-        } catch (IOException | RuntimeException e) {
-            LOG.warn("[Dedicated] Send to {} failed: {}", session.getId(), e.getMessage());
-        }
+
+    private void sendPingToPlayer(String roomId, String playerId) {
+        WebSocketSession target = sessionManager.getSessionForPlayer(roomId, playerId);
+        if (target == null || !target.isOpen()) return;
+        String json = protocolCodec.encode(new PingMessage(null, playerId, roomId, System.currentTimeMillis()));
+        WebSocketSender.send(target, json);
+    }
+
+    @Override
+    public void destroy() {
+        close();
+    }
+
+    public void close() {
+        if (closed) return;
+        closed = true;
+        runner.stop();
+        for (DedicatedRoom room : rooms.values()) room.close();
+        rooms.clear();
     }
 }

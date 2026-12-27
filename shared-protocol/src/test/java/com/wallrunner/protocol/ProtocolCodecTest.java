@@ -51,7 +51,9 @@ class ProtocolCodecTest {
             new PlayerJoinedMessage("p2", "B", "#3498db", "#2980b9"),
             new PlayerLeftMessage("p2"),
             new RoomClosedMessage("ABC123"),
-            new ErrorMessage("Invalid input")
+            new ErrorMessage("Invalid input"),
+            new ModeSelectMessage("dedicated", null, null, "A", "c", null, null, "old-id", "tok-1"),
+            new ModeConfirmedMessage("dedicated", "DEDICATED-MAIN", "old-id", "#4ecca3", "#3db892", "tok-2")
         );
         for (ProtocolMessage msg : messages) {
             ProtocolMessage decoded = codec.decode(codec.encode(msg));
