@@ -5,9 +5,9 @@
             "type": "java",
             "name": "Client",
             "request": "launch",
-            "mainClass": "com.wallrunner.client.ClientApplication",
+            "mainClass": "com.wallrunner.client.Launcher",
+            "projectName": "client",
             "cwd": "${workspaceFolder}/client",
-            "vmArgs": "--module-path D:\\ProgramCode\\.jdks\\javafx-sdk-21.0.11\\lib --add-modules javafx.controls,javafx.fxml",
             "preLaunchTask": "mvn-compile"
         },
         {
@@ -15,6 +15,7 @@
             "name": "Server",
             "request": "launch",
             "mainClass": "com.wallrunner.server.WallRunnerServer",
+            "projectName": "server",
             "cwd": "${workspaceFolder}/server",
             "preLaunchTask": "mvn-compile"
         }
