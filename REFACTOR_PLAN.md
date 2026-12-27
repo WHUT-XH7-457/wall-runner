@@ -119,11 +119,11 @@ public interface GameSession extends AutoCloseable {
 
 涉及：根 `pom.xml`、各模块 POM、`server/dto/NetworkMessage.java`、`server/handler/GameWebSocketHandler.java`、`client/service/WebSocketClientService.java`、`server/service/RelayService.java`。
 
-- [ ] 盘点所有消息类型、方向、字段、默认值和权限，形成协议清单。
-- [ ] 新建 `shared-protocol`（或先建独立包），定义消息 DTO、类型枚举、编解码器、校验器及协议版本。
-- [ ] 用 Jackson 显式类型映射，不接受任意 Java 类名反序列化；限制消息长度和集合大小。
-- [ ] 保留现有 JSON 字段和类型作为迁移兼容层；确需破坏兼容时先定义版本协商及错误响应。
-- [ ] 逐种替换 Map 消息，最后清理旧 DTO 与重复序列化代码。
+- [x] 盘点所有消息类型、方向、字段、默认值和权限，形成协议清单。
+- [x] 新建 `shared-protocol`（或先建独立包），定义消息 DTO、类型枚举、编解码器、校验器及协议版本。
+- [x] 用 Jackson 显式类型映射，不接受任意 Java 类名反序列化；限制消息长度和集合大小。
+- [x] 保留现有 JSON 字段和类型作为迁移兼容层；确需破坏兼容时先定义版本协商及错误响应。
+- [x] 逐种替换 Map 消息为 ProtocolCodec 编解码；旧 `send(Map)` / `setOnMessage` / `IRelayService` Map 签名与 `NetworkMessage` 兼容保留（标 `@Deprecated`，未经确认不删除旧接口）。
 
 **验收：** 双向序列化往返、旧消息 fixture、未知类型、缺失字段、错误类型、超限消息及非法身份测试通过；客户端和服务端联机成功。
 

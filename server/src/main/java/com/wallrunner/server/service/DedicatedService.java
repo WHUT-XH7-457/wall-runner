@@ -22,6 +22,9 @@ import com.wallrunner.shared.entity.Player;
 import com.wallrunner.shared.event.GameEventBus;
 import com.wallrunner.shared.physics.IPhysicsEngine;
 import com.wallrunner.shared.physics.PhysicsEngine;
+import com.wallrunner.protocol.ProtocolCodec;
+import com.wallrunner.protocol.message.PingMessage;
+import com.wallrunner.protocol.message.StateMessage;
 
 /**
  * 公共服务器模式（Dedicated）调度与广播。
@@ -40,6 +43,7 @@ public class DedicatedService implements IDedicatedService {
     private final SessionManager sessionManager;
     private final ObjectMapper objectMapper = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private final ProtocolCodec protocolCodec = new ProtocolCodec();
 
     private final Map<String, Boolean> activeDedicated = new ConcurrentHashMap<>();
     private final Map<String, IPhysicsEngine> roomEngines = new ConcurrentHashMap<>();
@@ -55,6 +59,7 @@ public class DedicatedService implements IDedicatedService {
 
     private record PendingInput(String playerId, String action) {}
 
+    @org.springframework.beans.factory.annotation.Autowired
     public DedicatedService(RoomManager roomManager, SessionManager sessionManager,
                             @Value("${dedicated.room-id:DEDICATED-MAIN}") String mainRoomId,
                             @Value("${dedicated.broadcast-every-ticks:2}") int broadcastEveryTicks,
@@ -255,19 +260,10 @@ public class DedicatedService implements IDedicatedService {
     private final Map<String, Long> stateBroadcastSequence = new ConcurrentHashMap<>();
 
     private void sendPing(String roomId, String playerId) {
-        Map<String, Object> ping = Map.of("type", "ping", "roomId", roomId,
-                "playerId", playerId, "timestamp", System.currentTimeMillis());
-        String json;
-        try {
-            json = objectMapper.writeValueAsString(ping);
-        } catch (Exception e) {
-            LOG.warn("[Dedicated] Ping serialize failed", e);
-            return;
-        }
-        TextMessage tm = new TextMessage(json);
+        String json = protocolCodec.encode(new PingMessage(null, playerId, roomId, System.currentTimeMillis()));
         for (WebSocketSession s : sessionManager.getAllSessions().values()) {
             if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()) {
-                sendSafely(s, tm);
+                com.wallrunner.server.ws.WebSocketSender.send(s, json);
             }
         }
     }
@@ -288,21 +284,18 @@ public class DedicatedService implements IDedicatedService {
     private void broadcastState(String roomId, GameState state) {
         try {
             String payloadJson = objectMapper.writeValueAsString(state);
-            Map<String, Object> envelope = new java.util.LinkedHashMap<>();
-            envelope.put("type", "state");
-            envelope.put("payload", payloadJson);
-            envelope.put("tick", stateBroadcastSequence.compute(roomId, (k, v) -> v == null ? 1L : v + 1L));
-            String json = objectMapper.writeValueAsString(envelope);
-            TextMessage tm = new TextMessage(json);
+            long tick = stateBroadcastSequence.compute(roomId, (k, v) -> v == null ? 1L : v + 1L);
+            String json = protocolCodec.encode(new StateMessage(payloadJson, tick, null, roomId, System.currentTimeMillis()));
             for (WebSocketSession s : sessionManager.getAllSessions().values()) {
                 if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()) {
-                    sendSafely(s, tm);
+                    com.wallrunner.server.ws.WebSocketSender.send(s, json);
                 }
             }
         } catch (Exception e) {
             LOG.warn("[Dedicated] Broadcast failed for room {}", roomId, e);
         }
     }
+
 
     private void sendSafely(WebSocketSession session, TextMessage message) {
         try {

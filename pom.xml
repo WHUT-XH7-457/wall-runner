@@ -14,6 +14,7 @@
 
     <modules>
         <module>shared-core</module>
+        <module>shared-protocol</module>
         <module>server</module>
         <module>client</module>
     </modules>

@@ -6,7 +6,9 @@ import java.util.Map;
  * 客户端与服务端之间的统一 JSON 消息契约。
  *
  * 原则：纯 POJO，无业务逻辑，用于 Jackson 序列化。
+ * @deprecated 兼容保留；新代码请使用 com.wallrunner.protocol.message 下的强类型 DTO 与 ProtocolCodec。
  */
+@Deprecated
 public class NetworkMessage {
     public enum Type {
         JOIN, CREATE, LEAVE, INPUT, STATE, ERROR, ROOM_INFO
