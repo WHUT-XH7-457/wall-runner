@@ -197,7 +197,7 @@ public class DedicatedService implements IDedicatedService, DisposableBean {
     private void broadcastState(String roomId, GameSnapshot snapshot, Map<String, Long> inputAcks) {
         try {
             String payloadJson = domainMapper.writeValueAsString(snapshot.toGameState());
-            StateMessage msg = new StateMessage(payloadJson, snapshot.tick(), inputAcks, roomId, System.currentTimeMillis());
+            StateMessage msg = new StateMessage(payloadJson, snapshot.tick(), inputAcks, roomId, null);
             String json = protocolCodec.encode(msg);
             for (WebSocketSession s : sessionManager.getAllSessions().values()) {
                 if (roomId.equals(sessionManager.getRoomId(s.getId())) && s.isOpen()) {

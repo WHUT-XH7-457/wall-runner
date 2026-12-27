@@ -123,6 +123,14 @@ public class SessionManager implements ISessionManager {
 
     private static String resumeKey(String roomId, String playerId) { return roomId + "|" + playerId; }
 
+    public record BindingStats(int sessions, int roomBindings, int playerBindings,
+                               int playerReverseBindings, int resumeTokens) {}
+
+    public BindingStats getBindingStats() {
+        return new BindingStats(sessions.size(), sessionToRoom.size(), sessionToPlayer.size(),
+                playerToSession.size(), resumeTokens.size());
+    }
+
     public boolean hasSession(String sessionId) {
         return sessionId != null && sessions.containsKey(sessionId);
     }

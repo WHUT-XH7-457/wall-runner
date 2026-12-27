@@ -126,6 +126,7 @@ public class GameController implements AutoCloseable {
     }
 
     /** 兼容旧的 7 参数直接实例化调用。 */
+    @Deprecated(forRemoval = false)
     public GameController(IWebSocketClient ws, IStateManager sm, IRenderer renderer,
                           IInputHandler input, IGameLoop loop,
                           ILocalPhysicsEngine physics, IPredictor predictor) {
