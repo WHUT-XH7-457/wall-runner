@@ -145,11 +145,11 @@ public interface GameSession extends AutoCloseable {
 
 涉及：`client/service/Renderer.java`、`IRenderer.java`、`WebSocketClientService.java`、`InputService.java`、`client/controller/SettingsController.java`、`GameController.java`。
 
-- [ ] 保留统一 GameRenderer 入口，按实际职责提取 WorldRenderer、PlayerRenderer、EffectRenderer、HUDRenderer、OverlayRenderer、IndicatorRenderer。
-- [ ] 保持原绘制顺序、坐标变换、GraphicsContext 状态隔离及视觉效果；不为每个小绘制函数建立类。
-- [ ] 将玩家外观、音效、FPS、预测开关等从网络服务迁入 ClientSettings；提取 SettingsRepository，保持原配置格式及默认值。
-- [ ] 提取旁观、排行榜及输入映射逻辑；保留 FXML/CSS 兼容性。
-- [ ] 网络服务仅负责连接、收发、协议和必要连接配置；离线模式不依赖网络获取本地设置。
+- [x] 保留统一 GameRenderer 入口，按实际职责提取 WorldRenderer、PlayerRenderer、EffectRenderer、HUDRenderer、OverlayRenderer、IndicatorRenderer。
+- [x] 保持原绘制顺序、坐标变换、GraphicsContext 状态隔离及视觉效果；不为每个小绘制函数建立类。
+- [x] 将玩家外观、音效、FPS、预测开关等从网络服务迁入 ClientSettings；提取 SettingsRepository，保持原配置格式及默认值。
+- [x] 提取旁观、排行榜及输入映射逻辑；保留 FXML/CSS 兼容性。
+- [x] 网络服务仅负责连接、收发、协议和必要连接配置；离线模式不依赖网络获取本地设置。
 
 **验收：** 四种模式 UI、设置保存恢复、音效、FPS、旁观、排行榜及退出行为正常；无新增 FX 线程违规。
 

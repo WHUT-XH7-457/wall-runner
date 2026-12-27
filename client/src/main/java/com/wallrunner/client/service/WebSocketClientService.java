@@ -11,7 +11,6 @@ import com.wallrunner.shared.entity.GameState;
 import com.wallrunner.shared.snapshot.GameSnapshot;
 
 import org.springframework.beans.factory.DisposableBean;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
@@ -44,12 +43,7 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
     private volatile WebSocket webSocket;
     private volatile boolean connected = false;
 
-    // 兼容访问器背后的字段（阶段 5 由 ClientSettings 统一承载）
-    private String playerName;
-    private boolean showFps;
-    private boolean soundEnabled;
-    private boolean predictionEnabled;
-    private boolean showNames;
+    private final com.wallrunner.client.settings.ClientSettings settings;
     private long latency = 0;
     private volatile String currentRoomId;
     private volatile String myId;
@@ -57,15 +51,8 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
     private String resumeToken;
     private String resumeRoomId;
     private boolean resumeDedicated;
-    private double timeBonusInterval;
-    private int timeBonusPoints;
-    private String fillColor = "";
-    private String strokeColor = "";
-    private double strokeWidth;
     private java.util.Timer heartbeatTimer;
 
-    private String serverAddress;
-    private int serverPort;
     private final String clientId = UUID.randomUUID().toString();
 
     private volatile Consumer<GameState> onStateReceived;
@@ -78,27 +65,28 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
 
     public record StateEnvelope(GameState state, long tick, Map<String, Long> inputAcks) {}
 
+    /** Spring 主构造器：共享由 SettingsRepository 加载的 ClientSettings，不读取 Preferences。 */
+    @org.springframework.beans.factory.annotation.Autowired
+    public WebSocketClientService(com.wallrunner.client.settings.ClientSettings settings) {
+        this.settings = settings != null ? settings : new com.wallrunner.client.settings.ClientSettings();
+    }
+
+    /** 兼容旧的 10 参数直接实例化方式。 */
     public WebSocketClientService(
-            @Value("${client.default.player-name:玩家}") String playerName,
-            @Value("${client.default.show-fps:true}") boolean showFps,
-            @Value("${client.default.sound-enabled:true}") boolean soundEnabled,
-            @Value("${client.default.prediction-enabled:true}") boolean predictionEnabled,
-            @Value("${client.default.show-names:true}") boolean showNames,
-            @Value("${client.default.time-bonus-interval:5.0}") double timeBonusInterval,
-            @Value("${client.default.time-bonus-points:10}") int timeBonusPoints,
-            @Value("${client.default.stroke-width:0.6}") double strokeWidth,
-            @Value("${client.server.address:localhost}") String serverAddress,
-            @Value("${client.server.port:8080}") int serverPort) {
-        this.playerName = playerName;
-        this.showFps = showFps;
-        this.soundEnabled = soundEnabled;
-        this.predictionEnabled = predictionEnabled;
-        this.showNames = showNames;
-        this.timeBonusInterval = timeBonusInterval;
-        this.timeBonusPoints = timeBonusPoints;
-        this.strokeWidth = strokeWidth;
-        this.serverAddress = serverAddress;
-        this.serverPort = serverPort;
+            String playerName, boolean showFps, boolean soundEnabled, boolean predictionEnabled,
+            boolean showNames, double timeBonusInterval, int timeBonusPoints, double strokeWidth,
+            String serverAddress, int serverPort) {
+        this.settings = new com.wallrunner.client.settings.ClientSettings();
+        settings.setPlayerName(playerName);
+        settings.setShowFps(showFps);
+        settings.setSoundEnabled(soundEnabled);
+        settings.setPredictionEnabled(predictionEnabled);
+        settings.setShowNames(showNames);
+        settings.setTimeBonusInterval(timeBonusInterval);
+        settings.setTimeBonusPoints(timeBonusPoints);
+        settings.setStrokeWidth(strokeWidth);
+        settings.setServerAddress(serverAddress);
+        settings.setServerPort(serverPort);
     }
 
     @Override public String getClientId() { return clientId; }
@@ -148,23 +136,15 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
         clearPendingMessages();
     }
 
-    public void loadSavedColors() {
-        java.util.prefs.Preferences prefs = java.util.prefs.Preferences.userNodeForPackage(com.wallrunner.client.controller.SettingsController.class);
-        boolean autoColor = prefs.getBoolean("auto_color", true);
-        if (!autoColor) {
-            String fill = prefs.get("fill_color", "");
-            String stroke = prefs.get("stroke_color", "");
-            if (fill != null && !fill.isEmpty()) this.fillColor = fill;
-            if (stroke != null && !stroke.isEmpty()) this.strokeColor = stroke;
-        }
-    }
+    /** 兼容保留：颜色已由 SettingsRepository 加载到 ClientSettings，无需网络服务读取 Preferences。 */
+    public void loadSavedColors() { }
 
     @Override public boolean isConnected() { return connected; }
 
     @Override public void joinDedicated(String name) {
         boolean useResume = resumeDedicated && resumePlayerId != null && resumeToken != null;
         sendProtocol(new ModeSelectMessage("dedicated", null, null, name, clientId,
-                nonEmptyOrNull(fillColor), nonEmptyOrNull(strokeColor),
+                nonEmptyOrNull(settings.getFillColor()), nonEmptyOrNull(settings.getStrokeColor()),
                 useResume ? resumePlayerId : null, useResume ? resumeToken : null));
     }
 
@@ -172,14 +152,14 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
 
     @Override public void createRoom(String name, String customRoomId) {
         sendProtocol(new ModeSelectMessage("relay", "create", nonEmptyOrNull(customRoomId), name, clientId,
-                nonEmptyOrNull(fillColor), nonEmptyOrNull(strokeColor)));
+                nonEmptyOrNull(settings.getFillColor()), nonEmptyOrNull(settings.getStrokeColor())));
     }
 
     @Override public void joinRoom(String roomId, String name) {
         boolean useResume = !resumeDedicated && roomId != null && roomId.equals(resumeRoomId)
                 && resumePlayerId != null && resumeToken != null;
         sendProtocol(new ModeSelectMessage("relay", "join", roomId, name, clientId,
-                nonEmptyOrNull(fillColor), nonEmptyOrNull(strokeColor),
+                nonEmptyOrNull(settings.getFillColor()), nonEmptyOrNull(settings.getStrokeColor()),
                 useResume ? resumePlayerId : null, useResume ? resumeToken : null));
     }
 
@@ -282,36 +262,36 @@ public class WebSocketClientService implements IWebSocketClient, DisposableBean 
         }
     }
 
-    @Override public String getPlayerName() { return playerName; }
-    @Override public void setPlayerName(String name) { this.playerName = name != null && !name.isEmpty() ? name : "玩家"; }
-    @Override public boolean isShowFps() { return showFps; }
-    @Override public void setShowFps(boolean v) { this.showFps = v; }
-    @Override public boolean isSoundEnabled() { return soundEnabled; }
-    @Override public void setSoundEnabled(boolean v) { this.soundEnabled = v; }
-    @Override public boolean isPredictionEnabled() { return predictionEnabled; }
-    @Override public void setPredictionEnabled(boolean v) { this.predictionEnabled = v; }
-    @Override public boolean isShowNames() { return showNames; }
-    @Override public void setShowNames(boolean v) { this.showNames = v; }
+    @Override public String getPlayerName() { return settings.getPlayerName(); }
+    @Override public void setPlayerName(String name) { settings.setPlayerName(name); }
+    @Override public boolean isShowFps() { return settings.isShowFps(); }
+    @Override public void setShowFps(boolean v) { settings.setShowFps(v); }
+    @Override public boolean isSoundEnabled() { return settings.isSoundEnabled(); }
+    @Override public void setSoundEnabled(boolean v) { settings.setSoundEnabled(v); }
+    @Override public boolean isPredictionEnabled() { return settings.isPredictionEnabled(); }
+    @Override public void setPredictionEnabled(boolean v) { settings.setPredictionEnabled(v); }
+    @Override public boolean isShowNames() { return settings.isShowNames(); }
+    @Override public void setShowNames(boolean v) { settings.setShowNames(v); }
     @Override public long getLatency() { return latency; }
     @Override public String getCurrentRoomId() { return currentRoomId; }
     @Override public void setCurrentRoomId(String id) { this.currentRoomId = id; }
     @Override public String getMyId() { return myId; }
     @Override public void setMyId(String id) { this.myId = id; }
-    @Override public double getTimeBonusInterval() { return timeBonusInterval; }
-    @Override public void setTimeBonusInterval(double v) { this.timeBonusInterval = v > 0 ? v : 5.0; }
-    @Override public int getTimeBonusPoints() { return timeBonusPoints; }
-    @Override public void setTimeBonusPoints(int v) { this.timeBonusPoints = v >= 0 ? v : 10; }
-    @Override public String getFillColor() { return fillColor; }
-    @Override public void setFillColor(String v) { this.fillColor = v != null ? v : ""; }
-    @Override public String getStrokeColor() { return strokeColor; }
-    @Override public void setStrokeColor(String v) { this.strokeColor = v != null ? v : ""; }
-    @Override public double getStrokeWidth() { return strokeWidth; }
-    @Override public void setStrokeWidth(double v) { this.strokeWidth = v > 0 ? v : 0.6; }
-    @Override public String getServerAddress() { return serverAddress; }
-    @Override public void setServerAddress(String v) { this.serverAddress = v != null && !v.isEmpty() ? v : "localhost"; }
-    @Override public int getServerPort() { return serverPort; }
-    @Override public void setServerPort(int v) { this.serverPort = v > 0 && v < 65536 ? v : 8080; }
-    @Override public String getServerUrl() { return "ws://" + serverAddress + ":" + serverPort + "/ws/game"; }
+    @Override public double getTimeBonusInterval() { return settings.getTimeBonusInterval(); }
+    @Override public void setTimeBonusInterval(double v) { settings.setTimeBonusInterval(v); }
+    @Override public int getTimeBonusPoints() { return settings.getTimeBonusPoints(); }
+    @Override public void setTimeBonusPoints(int v) { settings.setTimeBonusPoints(v); }
+    @Override public String getFillColor() { return settings.getFillColor(); }
+    @Override public void setFillColor(String v) { settings.setFillColor(v); }
+    @Override public String getStrokeColor() { return settings.getStrokeColor(); }
+    @Override public void setStrokeColor(String v) { settings.setStrokeColor(v); }
+    @Override public double getStrokeWidth() { return settings.getStrokeWidth(); }
+    @Override public void setStrokeWidth(double v) { settings.setStrokeWidth(v); }
+    @Override public String getServerAddress() { return settings.getServerAddress(); }
+    @Override public void setServerAddress(String v) { settings.setServerAddress(v); }
+    @Override public int getServerPort() { return settings.getServerPort(); }
+    @Override public void setServerPort(int v) { settings.setServerPort(v); }
+    @Override public String getServerUrl() { return "ws://" + settings.getServerAddress() + ":" + settings.getServerPort() + "/ws/game"; }
 
     private void startHeartbeat() {
         stopHeartbeat();

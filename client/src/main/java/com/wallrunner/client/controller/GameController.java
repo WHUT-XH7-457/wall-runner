@@ -1,15 +1,14 @@
 package com.wallrunner.client.controller;
 
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.prefs.Preferences;
 
 import com.wallrunner.client.ClientApplication;
 import com.wallrunner.client.engine.ILocalPhysicsEngine;
 import com.wallrunner.client.engine.IPredictor;
 import com.wallrunner.client.service.IGameLoop;
+import com.wallrunner.client.service.GameRenderer;
 import com.wallrunner.client.service.IInputHandler;
 import com.wallrunner.client.service.IRenderer;
 import com.wallrunner.client.service.IStateManager;
@@ -212,7 +211,7 @@ public class GameController implements AutoCloseable {
         GameSnapshot state = session.getSnapshot();
         String lid = localId();
         double camY = spectatorSelector.resolveCameraY(state, lid);
-        renderer.render(state, sessionMode.rendererKey(), camY, ws.isShowFps(), lid);
+        renderer.render(state, sessionMode.rendererKey(), camY, settings.isShowFps(), lid);
         updateLeaderboard(state);
         updateLifecycleOverlays(state);
 
@@ -510,19 +509,11 @@ public class GameController implements AutoCloseable {
     }
 
     private void reloadKeys() {
-        Preferences prefs = Preferences.userNodeForPackage(SettingsController.class);
-        input.setJumpKeys(parseJumpKeys(prefs.get("jump_keys", settings.getJumpKeys())));
+        input.setJumpKeys(com.wallrunner.client.service.InputKeyMapper.parseKeys(settings.getJumpKeys()));
     }
 
     static Set<KeyCode> parseJumpKeys(String value) {
-        Set<KeyCode> keys = new LinkedHashSet<>();
-        if (value != null) {
-            for (String k : value.split(",")) {
-                try { keys.add(KeyCode.valueOf(k.trim())); } catch (IllegalArgumentException ignored) { }
-            }
-        }
-        if (keys.isEmpty()) keys.add(KeyCode.SPACE);
-        return keys;
+        return com.wallrunner.client.service.InputKeyMapper.parseKeys(value);
     }
 
     private void hideOverlays() {
@@ -597,6 +588,6 @@ public class GameController implements AutoCloseable {
         ws.setOnMessage(null);
         ws.setOnStateReceived(null);
         if (ws instanceof WebSocketClientService concrete) concrete.setOnStateEnvelope(null);
-        if (renderer instanceof com.wallrunner.client.service.Renderer concreteRenderer) concreteRenderer.clearEffects();
+        if (renderer instanceof GameRenderer concreteRenderer) concreteRenderer.clearEffects();
     }
 }
