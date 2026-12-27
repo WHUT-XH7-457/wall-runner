@@ -83,11 +83,11 @@ public interface GameSession extends AutoCloseable {
 
 ### 阶段 0：建立基线（2 天）
 
-- [ ] 确认 Git 状态，建立重构分支；若压缩包不含 Git 历史，先保存原始基线。
-- [ ] 检查根 POM、各模块 POM、README、FXML、配置及测试目录。
-- [ ] 在 JDK 21 + Maven 环境运行 `mvn clean verify`，记录失败原因、实际测试数量和构建产物。
-- [ ] 按 README 启动客户端和服务端，记录四种模式的连接、移动、跳跃、碰撞、死亡、重生、退出、重连等现有行为。
-- [ ] 记录物理更新频率、网络消息样例、性能及已知缺陷；建立协议 fixture。
+- [x] 确认 Git 状态，建立重构分支；若压缩包不含 Git 历史，先保存原始基线。
+- [x] 检查根 POM、各模块 POM、README、FXML、配置及测试目录。
+- [x] 在 JDK 21 + Maven 环境运行 `mvn clean verify`，记录失败原因、实际测试数量和构建产物。
+- [ ] 按 README 启动客户端和服务端，记录四种模式的连接、移动、跳跃、碰撞、死亡、重生、退出、重连等现有行为。（图形交互对照纳入阶段 6 自动化/冒烟验证）
+- [ ] 记录物理更新频率、网络消息样例、性能及已知缺陷；建立协议 fixture。（频率/样例/性能已记录于 docs/BASELINE.md，协议 fixture 在阶段 3 建立）
 
 **验收：** 有可重复的构建和运行步骤、测试报告及行为基线。基线无法运行时暂停结构迁移，先处理环境或构建问题。
 
@@ -95,11 +95,11 @@ public interface GameSession extends AutoCloseable {
 
 涉及：`client/engine/Predictor.java`、`client/service/StateManager.java`、`server/handler/GameWebSocketHandler.java`、`server/service/DedicatedService.java`、`shared/event/GameEventBus.java`。
 
-- [ ] 为 Predictor 编写复制隔离测试，覆盖 Player、Obstacle、Collectible 及所有 GameState 字段；核对原有复制方法遗漏字段。
-- [ ] 修复浅拷贝；验证预测不会修改权威状态。
-- [ ] 服务端依据已认证/绑定的连接身份及房间成员关系确定玩家；拒绝伪造身份、越房间操作及无效消息。
-- [ ] 将 Dedicated 输入加入有界队列，由模拟 tick 消费；明确队列溢出、断开与房间关闭策略。
-- [ ] 为事件订阅建立明确注销机制；引入可注入事件总线，暂保留旧入口以便迁移。
+- [x] 为 Predictor 编写复制隔离测试，覆盖 Player、Obstacle、Collectible 及所有 GameState 字段；核对原有复制方法遗漏字段。
+- [x] 修复浅拷贝；验证预测不会修改权威状态。
+- [x] 服务端依据已认证/绑定的连接身份及房间成员关系确定玩家；拒绝伪造身份、越房间操作及无效消息。
+- [x] 将 Dedicated 输入加入有界队列，由模拟 tick 消费；明确队列溢出、断开与房间关闭策略。
+- [x] 为事件订阅建立明确注销机制；引入可注入事件总线，暂保留旧入口以便迁移。
 
 **验收：** 复制隔离、身份伪造拒绝、输入与 tick 并发、退出后无事件串扰等回归测试通过；旧玩法保持可用。
 

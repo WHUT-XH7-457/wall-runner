@@ -311,7 +311,9 @@ public class GameController {
         String rid = (String) msg.get("roomId");
         String fillColor = (String) msg.get("fillColor");
         String strokeColor = (String) msg.get("strokeColor");
-        ws.setMyId(ws.getClientId());
+        String pid = (String) msg.get("playerId");
+        ws.setMyId(pid != null ? pid : ws.getClientId());
+        sm.setLocalPlayerId(pid != null ? pid : ws.getClientId());
         ws.setCurrentRoomId(rid);
         if (fillColor != null && !fillColor.isEmpty()) {
             ws.setFillColor(fillColor);

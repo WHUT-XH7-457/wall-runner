@@ -7,28 +7,48 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * WebSocket 会话注册表。
- *
- * 职责：管理 sessionId → WebSocketSession 与 roomId 绑定关系。
- * 原则：纯注册表，零业务逻辑。
+ * WebSocket 会话注册表：维护 sessionId → WebSocketSession、绑定房间与绑定玩家身份。
+ * playerId 由服务端在加入房间时绑定为真实连接身份，不从后续消息中读取。
  */
 @Service
 public class SessionManager implements ISessionManager {
 
     private final Map<String, WebSocketSession> sessions = new ConcurrentHashMap<>();
     private final Map<String, String> sessionToRoom = new ConcurrentHashMap<>();
+    private final Map<String, String> sessionToPlayer = new ConcurrentHashMap<>();
 
     public void register(WebSocketSession session) {
-        sessions.put(session.getId(), session);
+        if (session != null && session.getId() != null) sessions.put(session.getId(), session);
     }
 
     public void unregister(String sessionId) {
+        if (sessionId == null) return;
         sessions.remove(sessionId);
         sessionToRoom.remove(sessionId);
+        sessionToPlayer.remove(sessionId);
     }
 
     public void bindRoom(String sessionId, String roomId) {
-        sessionToRoom.put(sessionId, roomId);
+        if (sessionId != null && roomId != null) sessionToRoom.put(sessionId, roomId);
+    }
+
+    public void unbindRoom(String sessionId) {
+        if (sessionId != null) sessionToRoom.remove(sessionId);
+    }
+
+    public void unbindIdentity(String sessionId) {
+        if (sessionId != null) {
+            sessionToRoom.remove(sessionId);
+            sessionToPlayer.remove(sessionId);
+        }
+    }
+
+    public void bindPlayer(String sessionId, String playerId) {
+        if (sessionId != null && playerId != null) sessionToPlayer.put(sessionId, playerId);
+    }
+
+    public String getPlayerId(String sessionId) {
+        return sessionToPlayer.get(sessionId);
     }
 
     public String getRoomId(String sessionId) {
@@ -44,6 +64,6 @@ public class SessionManager implements ISessionManager {
     }
 
     public boolean hasSession(String sessionId) {
-        return sessions.containsKey(sessionId);
+        return sessionId != null && sessions.containsKey(sessionId);
     }
 }

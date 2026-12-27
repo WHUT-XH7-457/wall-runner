@@ -212,7 +212,7 @@ public class WebSocketClientService implements IWebSocketClient {
         Map<String, Object> msg = new java.util.HashMap<>();
         msg.put("type", "input");
         msg.put("action", action);
-        msg.put("playerId", clientId);
+        msg.put("playerId", myId != null ? myId : clientId);
         send(msg);
     }
 
@@ -385,9 +385,10 @@ public class WebSocketClientService implements IWebSocketClient {
 
                 if ("room_created".equals(type)) {
                     String roomId = (String) msg.get("roomId");
+                    String playerId = (String) msg.get("playerId");
                     if (roomId != null) {
                         currentRoomId = roomId;
-                        myId = clientId;
+                        myId = playerId != null ? playerId : clientId;
                     }
                 } else if ("joined_room".equals(type)) {
                     String roomId = (String) msg.get("roomId");

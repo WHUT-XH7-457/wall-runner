@@ -64,7 +64,12 @@ class GameWebSocketHandlerSecurityTest {
 
         GameState state = rooms.getRoom("DEDICATED-MAIN");
         assertFalse(state.getPlayers().get("conn-victim").isJumping(), "伪造 playerId 不得让其他玩家起跳");
-        assertTrue(state.getPlayers().get("conn-attacker").isJumping());
+        assertFalse(state.getPlayers().get("conn-attacker").isJumping(), "伪造身份输入应被拒绝，而不是落到任一方");
+
+        send(s2, "{\"type\":\"input\",\"action\":\"jump\"}");
+        dedicated.tick();
+        assertTrue(state.getPlayers().get("conn-attacker").isJumping(), "省略 playerId 时应使用连接绑定身份");
+        assertFalse(s2.receivedOfType("error").isEmpty());
     }
 
     @Test
@@ -105,9 +110,11 @@ class GameWebSocketHandlerSecurityTest {
         host.sentMessages.clear();
 
         send(guest, "{\"type\":\"input\",\"action\":\"jump\",\"playerId\":\"forged-host-id\"}");
+        assertTrue(host.sentMessages.isEmpty(), "伪造 playerId 的转发输入必须被拒绝");
 
-        assertFalse(host.sentMessages.isEmpty(), "房主应收到访客输入");
+        send(guest, "{\"type\":\"input\",\"action\":\"jump\"}");
+        assertFalse(host.sentMessages.isEmpty(), "房主应收到合法访客输入");
         String forwarded = host.sentMessages.get(host.sentMessages.size() - 1);
-        assertTrue(forwarded.contains("\"playerId\":\"conn-guest\""), "转发给房主的 playerId 必须由服务端绑定身份覆盖: " + forwarded);
+        assertTrue(forwarded.contains("\"playerId\":\"conn-guest\""), "转发给房主的 playerId 必须为连接绑定身份: " + forwarded);
     }
 }
